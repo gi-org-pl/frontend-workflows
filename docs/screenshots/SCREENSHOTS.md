@@ -30,10 +30,11 @@ viewports: 360, 1440
 ````
 
 The block opens with a line of three backticks and `screenshots`, at the very start of the line and outside any
-other fenced block, so an example of it inside another block (like the one above) is not read. Story ids are the ones Storybook builds (`title--story` in
-lower case); a route is a path of the app with an optional query, never another host. Widths go from 280 to 2560 px,
-at most five, default `360,768,1440`; the height follows the width (800 below 600 px, 1024 below 1200 px, else 900).
-A run takes at most 150 pictures. Anything else stops the run with a message that names the value.
+other fenced block, so an example of it inside another block (like the one above) is not read. Story ids are the
+ones Storybook builds (`title--story` in lower case); a route is a path of the app with an optional query, never
+another host. Widths go from 280 to 2560 px, at most five, default `360,768,1440`; the height follows the width (800
+below 600 px, 1024 below 1200 px, else 900). A run takes at most 150 pictures. Anything else stops the run with a
+message that names the value.
 
 **The capture** uses the same setup as `frontend-ci` and `frontend-e2e` (`frontend-ci/setup`, [CI.md](../ci/CI.md)):
 Node, the package manager with its cache, the dependencies from the lockfile - **without install scripts** by default
