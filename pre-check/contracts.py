@@ -18,7 +18,7 @@ Command line, for report.sh:
   contracts.py labels           print every label, one per line
   contracts.py validate SCHEMA FILE   exit 0 if FILE matches SCHEMA
   contracts.py fingerprint PR_JSON    print the fingerprint of a pull request
-  contracts.py patches FILES_JSON CHANGED_FILES
+  contracts.py patches FILES_JSON CHANGED_FILES TREE_JSON
                                       print the fingerprint of its patch set
                                       ("none" when it cannot be taken)
   contracts.py state LINE             print the fields of a state line
@@ -143,21 +143,62 @@ def load(path):
 # (screenshots/section.mjs) owns and replaces on every run.
 SCREENSHOTS_START = "<!-- screenshots:start -->"
 SCREENSHOTS_END = "<!-- screenshots:end -->"
+# How that workflow starts the section: its heading, then the commit and the
+# run, both links into the pull request's own repository ({repo}).
+SCREENSHOTS_HEAD = (r"<!-- screenshots:start -->\r?\n## Screenshots\r?\n\r?\n"
+                    r"Taken on \[`[0-9a-f]{{7}}`\]\(https://[A-Za-z0-9.-]+/{repo}/commit/[0-9a-f]{{40}}\) "
+                    r"by \[the screenshots workflow\]\(https://[A-Za-z0-9.-]+/{repo}/actions/runs/[0-9]+\) in Chromium")
+# What the reviewer reads in place of that section.
+SCREENSHOTS_STAND_IN = ("[Here the description has the section of the screenshots workflow: pictures of this pull "
+                        "request, taken and written by a workflow and replaced on every run. It is left out of what "
+                        "you read; it means that the description has screenshots.]")
 
 
-def description(body):
+def screenshots_section(body, repo):
+    """Where the section of the screenshots workflow is in BODY, as (start,
+    end), or None. Only a section of the exact shape that workflow writes
+    counts: one start marker and one end marker, in that order, the start
+    followed by its heading and the links to the commit and the run in REPO.
+    Anything else - no markers, several, nested or unterminated ones, or text
+    an author put between them - is not a section, and the whole description
+    counts."""
+    if not body or not repo or body.count(SCREENSHOTS_START) != 1 or body.count(SCREENSHOTS_END) != 1:
+        return None
+    start, end = body.find(SCREENSHOTS_START), body.find(SCREENSHOTS_END)
+    if end < start or not re.compile(SCREENSHOTS_HEAD.format(repo=re.escape(repo))).match(body, start):
+        return None
+    return start, end + len(SCREENSHOTS_END)
+
+
+def pr_repo(pr):
+    """The repository of a pull request (base.repo.full_name), "" when the
+    record does not name it."""
+    return str(((pr.get("base") or {}).get("repo") or {}).get("full_name") or "")
+
+
+def description(body, repo):
     """The description as far as the pre-check's freshness rules see it: the
-    screenshots section left out, and trailing white space with it (the
-    workflow adds the first section after a blank line). That workflow writes
-    the section with its own token, which starts no run, so an edit of the
-    section must not supersede a running review either. The reviewer still
-    reads the whole description."""
+    screenshots section (screenshots_section) left out, and trailing white
+    space with it (the workflow adds the first section after a blank line).
+    That workflow writes the section with its own token, which starts no run,
+    so an edit of the section must not supersede a running review either."""
     body = body or ""
-    start = body.find(SCREENSHOTS_START)
-    end = body.find(SCREENSHOTS_END, start) if start >= 0 else -1
-    if end >= 0:
-        body = body[:start] + body[end + len(SCREENSHOTS_END):]
+    span = screenshots_section(body, repo)
+    if span:
+        body = body[:span[0]] + body[span[1]:]
     return body.rstrip()
+
+
+def reviewed_description(body, repo):
+    """The description as the reviewer reads it: the same text the
+    fingerprint covers (description), with a fixed stand-in where the
+    screenshots section is, so that the reviewer knows the description has
+    screenshots without reading anything the fingerprint does not cover."""
+    body = body or ""
+    span = screenshots_section(body, repo)
+    if span:
+        return body[:span[0]] + SCREENSHOTS_STAND_IN + body[span[1]:]
+    return body
 
 
 def fingerprint(pr):
@@ -167,20 +208,38 @@ def fingerprint(pr):
     request still has the fingerprint it reviewed. The head and the diff are
     checked on their own; the title is left out, as a title-only edit does
     not start a run."""
-    data = json.dumps({"body": description(pr.get("body")), "draft": bool(pr.get("draft"))}, sort_keys=True)
+    data = json.dumps({"body": description(pr.get("body"), pr_repo(pr)), "draft": bool(pr.get("draft"))},
+                      sort_keys=True)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
-def patches_fingerprint(files, changed_files=None):
+def tree_modes(tree, files):
+    """The git modes (100644, 100755, 120000, 160000) at the head of every
+    path FILES names, from the recursive tree of the head commit; None when
+    the tree is not a complete listing (truncated or unreadable)."""
+    if not isinstance(tree, dict) or tree.get("truncated") or not isinstance(tree.get("tree"), list):
+        return None
+    paths = {f.get("filename") for f in files} | {f.get("previous_filename") for f in files if f.get("previous_filename")}
+    return {item["path"]: item.get("mode") for item in tree["tree"] if isinstance(item, dict) and item.get("path") in paths}
+
+
+_NOT_GIVEN = object()
+
+
+def patches_fingerprint(files, changed_files=_NOT_GIVEN, modes=None):
     """The fingerprint of a pull request's patch set: its file records from
     `pulls/N/files` (the diff from the merge base to the head), sorted, each
     with its name, its previous name, its status and its patch - or, for a
     file without a patch (binary, too large), its blob SHA, so that a changed
-    binary still changes the fingerprint. None when GitHub did not list every
-    file (CHANGED_FILES, the pull request's count, is larger), as the patch
-    set is then not known in full."""
-    if changed_files is not None and int(changed_files) > len(files):
-        return None
+    binary still changes the fingerprint - and its mode at the head (MODES,
+    tree_modes), which no patch shows (an executable bit, a symbolic link).
+    None when the patch set is not known in full: CHANGED_FILES, the pull
+    request's count, is not a number or is larger than the records GitHub
+    listed."""
+    if changed_files is not _NOT_GIVEN:
+        count = str(changed_files if changed_files is not None else "").strip()
+        if not count.isdigit() or int(count) > len(files):
+            return None
     entries = []
     for record in files:
         patch = record.get("patch")
@@ -190,6 +249,7 @@ def patches_fingerprint(files, changed_files=None):
             "status": record.get("status") or "",
             "patch": patch,
             "sha": None if patch is not None else record.get("sha"),
+            "mode": (modes or {}).get(record.get("filename") or ""),
         })
     entries.sort(key=lambda e: (e["filename"], e["previous_filename"], e["status"]))
     data = json.dumps(entries, sort_keys=True, ensure_ascii=False)
@@ -254,11 +314,15 @@ def main(argv):
         print(fingerprint(load(argv[2])))
         return 0
     if command == "patches":
-        changed = argv[3] if len(argv) > 3 and argv[3].isdigit() else None
+        # The count and the tree are required: without them the patch set is
+        # not known in full ("none", which matches no stored fingerprint).
         try:
-            print(patches_fingerprint(load_pages(argv[2]), changed) or "none")
-        except (OSError, ValueError):
-            print("none")
+            files = load_pages(argv[2])
+            modes = tree_modes(load(argv[4]), files)
+            patch_set = patches_fingerprint(files, argv[3], modes) if modes is not None else None
+        except (IndexError, OSError, ValueError):
+            patch_set = None
+        print(patch_set or "none")
         return 0
     if command == "carryable":
         return 0 if len(argv) > 2 and argv[2] in CARRYABLE else 1

@@ -112,8 +112,15 @@ class ProtectedPathTest(unittest.TestCase):
             "repos/r/git/trees/b?recursive=1": {"tree": [{"path": "vendor/lib", "mode": "160000"}], "truncated": True},
         })
         files = [f("src/link.ts", status="added"), f("src/a.ts"), f("vendor/lib", status="removed")]
-        self.assertEqual(collect.special_paths(gh, ctx, "r", "h", "b", files), {"src/link.ts", "vendor/lib"})
+        special, modes = collect.special_paths(gh, ctx, "r", "h", "b", files)
+        self.assertEqual(special, {"src/link.ts", "vendor/lib"})
         self.assertEqual(len(ctx.cut_sources), 1)
+        # The modes at the head go into the patch set fingerprint.
+        self.assertEqual(modes, {"src/link.ts": "120000", "src/a.ts": "100644"})
+
+    def test_no_head_modes_when_the_head_tree_is_cut(self):
+        gh = FakeGitHub({"repos/r/git/trees/*": {"tree": [], "truncated": True}})
+        self.assertIsNone(collect.special_paths(gh, documents.Context("n"), "r", "h", "b", [f("src/a.ts")])[1])
 
     def test_rename_without_patch(self):
         result = run([f("ci/build.yml", status="renamed", old=".github/workflows/build.yml", patch=None, changes=0)])
@@ -431,7 +438,23 @@ class CollectTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             scope = collect.collect(FakeGitHub(self.routes()), self.env(tmp))
         self.assertEqual(scope["merge_base"], "d" * 40)
-        self.assertEqual(scope["patches"], contracts.patches_fingerprint([f("src/a.ts")]))
+        self.assertEqual(scope["patches"], contracts.patches_fingerprint([f("src/a.ts")], 1, {}))
+
+    def test_the_reviewer_reads_the_description_the_fingerprint_covers(self):
+        section = ("<!-- screenshots:start -->\n## Screenshots\n\nTaken on [`aaaaaaa`](https://github.com/gi-org-pl/app/"
+                   "commit/" + "a" * 40 + ") by [the screenshots workflow](https://github.com/gi-org-pl/app/actions/"
+                   "runs/1) in Chromium, with reduced motion. SECRET-LOOKING TEXT\n<!-- screenshots:end -->")
+        with tempfile.TemporaryDirectory() as tmp:
+            routes = self.routes()
+            routes["repos/gi-org-pl/app/pulls/1"].update(body="Intro\n\n" + section + "\n",
+                                                          base={"sha": "b" * 40, "repo": {"full_name": "gi-org-pl/app"}})
+            env = self.env(tmp)
+            collect.collect(FakeGitHub(routes), env)
+            with open(os.path.join(env["CTX"], "pr.md"), encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn("Intro", text)
+        self.assertIn(contracts.SCREENSHOTS_STAND_IN, text)
+        self.assertNotIn("SECRET-LOOKING TEXT", text)
 
     def test_without_the_merge_base_the_patch_set_is_still_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:

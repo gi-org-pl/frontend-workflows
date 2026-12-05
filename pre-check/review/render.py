@@ -407,12 +407,13 @@ def carried(comment, head, reviewed):
         text = text.replace(status, human_status())
     if head == reviewed:
         note = ("{}Kept without a new review: the changes (the patch of every file) and the description of `{}` are "
-                "byte-identical to those it was reviewed with. Re-run the job to review it from scratch.").format(
+                "byte-identical to those it was reviewed with. Use \"Re-run all jobs\" on the run to review it from "
+                "scratch.").format(
                     CARRIED, head[:7])
     else:
         note = ("{}Carried over to `{}` without a new review: its changes (the patch of every file) and its "
                 "description are byte-identical to those of `{}`, which was reviewed. The findings and their links "
-                "refer to `{}`. Re-run the job to review `{}` from scratch.").format(
+                "refer to `{}`. Use \"Re-run all jobs\" on the run to review `{}` from scratch.").format(
                     CARRIED, head[:7], reviewed[:7], reviewed[:7], head[:7])
     lines = text.split("\n")
     at = next((i for i, line in enumerate(lines) if line.startswith("## Pre-check:")), None)

@@ -17,7 +17,7 @@ case "$args" in
     head=$FAKE_HEAD
     if [ -n "${FAKE_HEAD_AFTER_LABEL:-}" ] && grep -q "issues/1/labels -f" "$FAKE_LOG"; then head=$FAKE_HEAD_AFTER_LABEL; fi
     jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" --argjson d "${FAKE_DRAFT:-false}" \
-      --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b}, draft: $d, body: $body, changed_files: $n}' ;;
+      --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b, repo: {full_name: "gi-org-pl/x"}}, draft: $d, body: $body, changed_files: $n}' ;;
   # The second line of the Pre-check comment, from FAKE_STORED: "head outcome
   # fingerprint base [merge_base patches config reviewed]".
   *"issues/1/comments?per_page=100"*"split("*)
@@ -31,6 +31,7 @@ case "$args" in
   *"issues/comments/"*"--jq .body"*) printf '%s\n' "${FAKE_COMMENT:-}" ;;
   *"compare/"*"merge_base_commit"*) echo "${FAKE_MERGE_BASE-$MB}" ;;
   *"pulls/1/files?per_page=100"*) cat "${FAKE_FILES:-$FILES}" ;;
+  *"git/trees/"*"recursive=1"*) cat "${FAKE_TREE:-$TREE}" ;;
   *"issues/1/comments?per_page=100"*"event_time"*) echo "${FAKE_PUBLISHED_TIME:-}" ;;
   *"pulls/1/reviews"*) echo "${FAKE_REVIEWS:-[]}" ;;
   *"collaborators/"*"/permission"*) echo '{"permission": "write"}' ;;
@@ -64,8 +65,12 @@ OLD_HEAD=cccccccccccccccccccccccccccccccccccccccc
 FILES="$T/files.json" OTHER_FILES="$T/other-files.json"
 printf '%s\n' '[{"filename":"src/a.ts","status":"modified","sha":"1111111111111111111111111111111111111111","patch":"@@ -1 +1 @@\n-a\n+b"}]' > "$FILES"
 printf '%s\n' '[{"filename":"src/a.ts","status":"modified","sha":"1111111111111111111111111111111111111111","patch":"@@ -1 +1 @@\n-a\n+c"}]' > "$OTHER_FILES"
+TREE="$T/tree.json" EXEC_TREE="$T/exec-tree.json"
+printf '%s\n' '{"tree":[{"path":"src/a.ts","mode":"100644"}],"truncated":false}' > "$TREE"
+printf '%s\n' '{"tree":[{"path":"src/a.ts","mode":"100755"}],"truncated":false}' > "$EXEC_TREE"
 CONFIG=9999999999999999999999999999999999999999999999999999999999999999
-export MB FILES CONFIG
+# A re-run of the ci workflow must not look like a re-run of the pre-check.
+export MB FILES TREE CONFIG GITHUB_RUN_ATTEMPT=1
 
 failures=0
 check() { # name expected-exit command...
@@ -90,7 +95,7 @@ decisions='{"data_structures":[],"state":[],"api_contracts":[],"ux_behaviours":[
 mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
 echo '{"body": "", "draft": false}' > "$T/pr.json"
 FP=$(python3 "$HERE/contracts.py" fingerprint "$T/pr.json")
-PATCHES=$(python3 "$HERE/contracts.py" patches "$FILES" 1)
+PATCHES=$(python3 "$HERE/contracts.py" patches "$FILES" 1 "$TREE")
 cat > "$T/scope.json" << EOF
 {"head":"$HEAD_SHA","base":"$BASE_SHA","merge_base":"$MB","patches":"$PATCHES","fingerprint":"$FP","standards":"$HEAD_SHA","reviewed":["src/a.ts"],"file_count":1,"diff_lines":3,
  "max_diff_lines":3000,"unlisted":0,"truncated":false,"not_reviewed":[],"excluded":[],"excluded_lines":0,"safe_assets":[],
@@ -152,14 +157,21 @@ posted_has "base branch moved and changed the diff" || { echo "FAIL base moved c
 if labelled "pre-check: clean"; then echo "FAIL a changed diff was published"; failures=$((failures + 1)); fi
 check "a moved base whose merge base cannot be read falls back to the patches" 0 env FAKE_BASE=$NEW_BASE FAKE_FAIL="compare/" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 check "a moved base when GitHub did not list every file fails" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_CHANGED=2 bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+for count in '""' '"two"' null; do
+  check "a moved base with a file count of $count fails" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_CHANGED="$count" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+done
+check "a moved base with a mode changed at the head fails" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_TREE="$EXEC_TREE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+check "a moved base whose head tree cannot be read fails" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_FAIL="git/trees" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 
 # The screenshots workflow writes its section into the description with its
 # own token, which starts no run: that edit does not supersede the review.
 # shellcheck disable=SC2016 # Markdown backticks, not an expansion
-SECTION=$(printf '\n\n<!-- screenshots:start -->\n## Screenshots\n\nTaken on `aaaaaaa`.\n<!-- screenshots:end -->\n')
+SECTION=$(printf '\n\n<!-- screenshots:start -->\n## Screenshots\n\nTaken on [`aaaaaaa`](https://github.com/gi-org-pl/x/commit/%s) by [the screenshots workflow](https://github.com/gi-org-pl/x/actions/runs/7) in Chromium, with reduced motion.\n<!-- screenshots:end -->\n' "$HEAD_SHA")
+WRAPPED=$(printf '<!-- screenshots:start -->\ntext of the author\n<!-- screenshots:end -->')
 check "the screenshots section written during the review does not supersede it" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" FAKE_BODY="$SECTION" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 labelled "pre-check: clean" || { echo "FAIL screenshots edit superseded the review"; failures=$((failures + 1)); }
 check "an edit outside the screenshots section still supersedes it" 1 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" FAKE_BODY="text$SECTION" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+check "the author's text between the markers still supersedes it" 1 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" FAKE_BODY="$WRAPPED" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 
 check "a pull request turned draft meanwhile gets nothing published" 1 env FAKE_DRAFT=true bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 if grep -q "issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL draft run posted"; failures=$((failures + 1)); fi
@@ -283,6 +295,10 @@ check "carry: a base that moved after the gate with the same patches is carried 
 check "carry: a pull request that moved on publishes nothing" 0 carry clean FAKE_HEAD=$OLD_HEAD
 [ ! -e "$FAKE_POSTED" ] || { echo "FAIL moved head carried"; failures=$((failures + 1)); }
 check "carry: an incomplete reading of the gate is not carried over" 1 carry clean CARRY_BASE=""
+check "carry: \"Re-run failed jobs\" of a carried-over result does not pass again" 1 carry clean GITHUB_RUN_ATTEMPT=2
+grep -q 'Use "Re-run all jobs"' "$T/out" || { echo "FAIL re-run hint"; failures=$((failures + 1)); }
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL a re-run carried over"; failures=$((failures + 1)); }
+check "carry: a mode changed at the head after the gate is not carried over" 1 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_TREE="$EXEC_TREE"
 check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_COMMENT_ID=""
 check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYSE=skipped EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" bash "$HERE/report.sh" publish
 

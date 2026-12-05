@@ -69,9 +69,10 @@ added at the end - with every picture referenced by the commit that added it
 four pictures are shown in the open, more are folded per story or route. The description is read right before it is
 written, so an edit made during the run is kept; an edit made with the workflow token starts no workflow. The
 [pre-check](../pre-check/PROCESS.md#when-it-does-not-review) leaves this section out of its description fingerprint,
-so writing it neither supersedes a pre-check that is running nor makes its result stale; text a person puts between
-the markers is replaced by the next run and does not count as a description change either. A run that captured
-nothing publishes nothing.
+so writing it neither supersedes a pre-check that is running nor makes its result stale, and the pre-check's reviewer
+reads a fixed line in its place. Only a section of the exact shape this workflow writes counts as the section; text a
+person puts between the markers, or a second pair of markers, makes the whole description count again. A run that
+captured nothing publishes nothing.
 
 ## Security
 

@@ -29,13 +29,14 @@ Minor: a new workflow, and a pre-check that keeps reviews whose content did not 
   - **Carry-over to a byte-identical head.** When a new head (a merge of the base branch, a rebase) leaves the patch
     set, the description and the review settings byte-identical to those of the stored result, the gate answers
     `carry`: no analysis and no model; the review job carries the stored outcome over to the new head, notes it in
-    the Pre-check comment and ends the check exactly as that outcome. Any difference reviews as before; a re-run
-    always reviews from scratch. The hidden state line of the Pre-check comment gains `merge_base`, `patches`,
-    `config` and `reviewed`.
+    the Pre-check comment and ends the check exactly as that outcome. The patch set includes the mode of each changed
+    path at the head. Any difference reviews as before; "Re-run all jobs" always reviews from scratch. The hidden
+    state line of the Pre-check comment gains `merge_base`, `patches`, `config` and `reviewed`.
   - **The screenshots section does not count as a description change.** The section that `frontend-screenshots.yml`
     writes between `<!-- screenshots:start -->` and `<!-- screenshots:end -->` is left out of the description
     fingerprint, so that edit - made with the workflow token, which starts no new run - no longer supersedes a running
-    pre-check and leaves the check red.
+    pre-check and leaves the check red. Only a section of the exact shape that workflow writes is left out, and the
+    reviewer reads a fixed line in its place instead of the section, so what is reviewed is what is fingerprinted.
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#carry-over-to-a-byte-identical-head).
 
 ## 2.2.0 - 2026-11-05

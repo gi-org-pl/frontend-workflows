@@ -125,8 +125,8 @@ def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
         if outputs is not None:
             outputs.update(carried)
         return "carry", ("the changes and the description are byte-identical to those of commit {}, reviewed with the "
-                         "outcome {}; that result is carried over without a new review. Re-run the job to review it "
-                         "again.").format(carried["reviewed"][:7], carried["outcome"])
+                         "outcome {}; that result is carried over without a new review. Use \"Re-run all jobs\" to "
+                         "review it again.").format(carried["reviewed"][:7], carried["outcome"])
     try:
         runs = runs_last_hour(gh, env, now or datetime.datetime.now(datetime.timezone.utc))
     except github.GitHubError:
@@ -157,13 +157,15 @@ def carry_over(gh, env):
     """Whether the result stored for an earlier head holds for this one
     unchanged: the stored outcome is one of a finished review
     (contracts.CARRYABLE), and the pull request's patch set (every file
-    record of `pulls/N/files`: name, status, patch), its description outside
-    the screenshots section, its draft state and the review settings are
-    byte-identical to those the stored result was reviewed with. Returns what
+    record of `pulls/N/files`: name, status, patch, and the mode of each path
+    at the head), its description outside the screenshots section, its draft
+    state and the review settings are byte-identical to those the stored
+    result was reviewed with. Returns what
     the review job needs to carry it over, or None: on any difference, on a
-    re-run (a re-run always reviews), when the pull request has moved on from
-    the event's head, when GitHub did not list every file, and when anything
-    cannot be read - each of which means a normal review."""
+    re-run (a re-run of all jobs always reviews), when the pull request has
+    moved on from the event's head, when GitHub did not list every file or the
+    head tree is too large to list, and when anything cannot be read - each of
+    which means a normal review."""
     if env.get("RUN_ATTEMPT", "1") != "1":
         return None
     repo, number = env["REPO"], env.get("PR_NUMBER", "")
@@ -171,13 +173,14 @@ def carry_over(gh, env):
         pr = gh.api("repos/{}/pulls/{}".format(repo, number))
         if not env.get("HEAD_SHA") or pr["head"]["sha"] != env["HEAD_SHA"]:
             return None
-        files = gh.api("repos/{}/pulls/{}/files?per_page=100".format(repo, number), paginate=True)
         state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+        if not state or state["outcome"] not in contracts.CARRYABLE:
+            return None
+        files = gh.api("repos/{}/pulls/{}/files?per_page=100".format(repo, number), paginate=True)
+        modes = contracts.tree_modes(gh.api("repos/{}/git/trees/{}?recursive=1".format(repo, env["HEAD_SHA"])), files)
     except (github.GitHubError, KeyError, TypeError):
         return None
-    if not state or state["outcome"] not in contracts.CARRYABLE:
-        return None
-    patches = contracts.patches_fingerprint(files, pr.get("changed_files"))
+    patches = contracts.patches_fingerprint(files, pr.get("changed_files", ""), modes) if modes is not None else None
     fingerprint = contracts.fingerprint(pr)
     if (patches is None or state["patches"] != patches or state["fingerprint"] != fingerprint
             or state["config"] != contracts.config_fingerprint(env)):

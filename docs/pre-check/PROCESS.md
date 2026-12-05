@@ -349,10 +349,23 @@ starts no workflow, so before this rule it superseded a pre-check that was runni
 request again: the check stayed red until someone re-ran it. The fingerprint of the description therefore leaves that
 section out (`description()` in [`contracts.py`](../../pre-check/contracts.py), with the trailing white space the
 workflow adds around it): writing or replacing it neither supersedes a running review nor makes a stored result stale,
-and it does not stop a carry-over. The reviewer still reads the whole description, the section included. The price:
-a review whose context was collected before the first pictures arrived judged the description without them (a visible
-change may then get "Design comparison missing"), and the result stands until the next push, a description edit
-outside the section or a re-run. That was chosen over the alternatives because it needs nothing from callers: starting
+and it does not stop a carry-over.
+
+- **Only the workflow's own section is left out.** It counts as the section only when the description has exactly one
+  start marker and one end marker, in that order, and the start is followed by what `screenshots/section.mjs` writes:
+  the `## Screenshots` heading and the links to the commit and to the run of the screenshots workflow in the pull
+  request's own repository. Anything else - several, nested or unterminated markers, the end before the start, or an
+  author's text between the markers - is not the section, and the whole description counts. So an author cannot hide
+  part of the description from the fingerprint by wrapping it in the markers.
+- **The reviewer reads what the fingerprint covers.** In place of the section the reviewer gets a fixed line saying
+  that the description has the screenshots workflow's pictures; it never reads the section's text, which could change
+  without a new review. It cannot see pictures in any case, so it learns only that screenshots are there, not which
+  views they cover.
+- **The price:** a review whose context was collected before the first pictures arrived judged the description
+  without them (a visible change may then get "Design comparison missing"), and the result stands until the next push,
+  a description edit outside the section or a re-run.
+
+That was chosen over the alternatives because it needs nothing from callers: starting
 a new pre-check from the screenshots workflow would need a token other than the workflow token (a GitHub App or a
 personal token) or `actions: write` to re-run a run, a new secret or permission in every caller, and waiting for the
 screenshots in the pre-check would tie the two workflows together.
@@ -467,16 +480,20 @@ result of the earlier head is carried over, deterministically and without the mo
   byte, three fingerprints with the ones the Pre-check comment stores for the last result:
   - the **patch set**: every file record of the pull request (`pulls/N/files`, the diff from the merge base to the
     head) - its name, its previous name, its status and its patch, sorted by name; for a file without a patch (binary,
-    too large) its blob SHA instead, so a changed binary still counts as a change. Hunk headers are part of the patch,
-    so the same change at other line numbers is reviewed again,
+    too large) its blob SHA instead, so a changed binary still counts as a change; and the mode of each path at the
+    head (from the head's tree), so an executable bit or a symbolic link that no patch shows counts too. Hunk headers
+    are part of the patch, so the same change at other line numbers is reviewed again,
   - the **description** outside the screenshots section, and the draft state (the same fingerprint the publisher
     checks),
   - the **review settings**: the commit of this workflow (so a new version reviews again), the model, `standards_ref`,
     `max_diff_lines`, `exclude_paths` and `doc_repos`.
 - **When it is not carried over** - a normal review runs: any difference, a stored outcome that decided nothing
   ("not finished", "not pre-checked"), a stored result of a version without these fingerprints, a pull request with
-  more files than GitHub lists, a head that is no longer the event's, any API failure, and **every re-run**: re-running
-  the job always reviews from scratch, which is the way to have a carried-over head reviewed anyway.
+  more files than GitHub lists (or a file count that is not a number), a head tree too large to list, a head that is
+  no longer the event's, and any API failure. **"Re-run all jobs"** always reviews from scratch - the gate of a re-run
+  never carries over - and is the way to have a carried-over head reviewed anyway. "Re-run failed jobs" of a run that
+  carried a result over re-runs only the review job with the gate's old answer; that job then fails and says to use
+  "Re-run all jobs".
 - **What it does.** The gate answers `carry`; the analyse job does not run and no secret is used. The review job
   (`report.sh carry`) checks the pull request again as for publishing (head, description, draft state, diff, newer
   events) and that the stored result is still the one the gate compared; then it updates the Pre-check comment - the
@@ -486,8 +503,14 @@ result of the earlier head is carried over, deterministically and without the mo
   exactly as the stored outcome: "changes needed" stays red, "clean" and "advisory" pass, and "needs a person" passes
   only with an approval of the **new** head or a ruleset that requires one, as above.
 - **What is not read again.** Everything the reviewer read besides the diff and the description: linked issues and
-  documents, and the repository's guide on the base branch. A carried-over result is as current as they were when it
-  was reviewed; a push that changes the diff, a description edit or a re-run reads them again.
+  documents, the repository's guide on the base branch, and the files of the checkout, which the reviewer may read
+  beyond the diff - at the **old** head. After a rebase or a merge of the base branch the rest of the tree differs
+  even when every patch is identical, so code the change calls into may have changed underneath it without a new
+  review. A carried-over result is as current as all of that was when it was reviewed; a push that changes the diff, a
+  description edit or "Re-run all jobs" reads it again.
+- **A new base branch with the same diff is carried over too.** Retargeting the pull request (an `edited` event with a
+  new base) whose patch set stays byte-identical keeps the result, although the guide on the new base may differ; the
+  approval rules are always read from the current base when the check is decided.
 
 The hidden state line carries the fingerprints since this version; a Pre-check comment written by an older version has
 none, so the first run after a caller adopts this version reviews in full.

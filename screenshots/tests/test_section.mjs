@@ -41,6 +41,15 @@ describe("createSection()", () => {
       context,
     );
 
+    // pre-check/contracts.py (SCREENSHOTS_HEAD) recognises the section by
+    // this start; a change here has to change it there.
+    it("starts the way the pre-check recognises it", () => {
+      assert.match(
+        section,
+        /^<!-- screenshots:start -->\n## Screenshots\n\nTaken on \[`[0-9a-f]{7}`\]\(https:\/\/github\.com\/gi-org-pl\/mypolitics-app\/commit\/[0-9a-f]{40}\) by \[the screenshots workflow\]\(https:\/\/github\.com\/gi-org-pl\/mypolitics-app\/actions\/runs\/[0-9]+\) in Chromium/,
+      );
+    });
+
     it("sits between the markers and names the commit and the run", () => {
       assert.ok(section.startsWith(`${SECTION_START}\n## Screenshots`));
       assert.ok(section.endsWith(SECTION_END));
