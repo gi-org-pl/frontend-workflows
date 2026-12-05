@@ -18,10 +18,16 @@ Command line, for report.sh:
   contracts.py labels           print every label, one per line
   contracts.py validate SCHEMA FILE   exit 0 if FILE matches SCHEMA
   contracts.py fingerprint PR_JSON    print the fingerprint of a pull request
+  contracts.py patches FILES_JSON CHANGED_FILES
+                                      print the fingerprint of its patch set
+                                      ("none" when it cannot be taken)
+  contracts.py state LINE             print the fields of a state line
+  contracts.py carryable OUTCOME      exit 0 if a stored OUTCOME may be carried over
 """
 
 import hashlib
 import json
+import re
 import sys
 
 # Outcome -> (does frontend-pre-check / review pass, label)
@@ -133,20 +139,133 @@ def load(path):
         return json.load(fh)
 
 
+# The section of the description that the screenshots workflow
+# (screenshots/section.mjs) owns and replaces on every run.
+SCREENSHOTS_START = "<!-- screenshots:start -->"
+SCREENSHOTS_END = "<!-- screenshots:end -->"
+
+
+def description(body):
+    """The description as far as the pre-check's freshness rules see it: the
+    screenshots section left out, and trailing white space with it (the
+    workflow adds the first section after a blank line). That workflow writes
+    the section with its own token, which starts no run, so an edit of the
+    section must not supersede a running review either. The reviewer still
+    reads the whole description."""
+    body = body or ""
+    start = body.find(SCREENSHOTS_START)
+    end = body.find(SCREENSHOTS_END, start) if start >= 0 else -1
+    if end >= 0:
+        body = body[:start] + body[end + len(SCREENSHOTS_END):]
+    return body.rstrip()
+
+
 def fingerprint(pr):
     """What a review depends on that can change without a push and still
-    starts a new run: the description and the draft state. A run publishes
-    only while the pull request still has the fingerprint it reviewed. The
-    head and the base are checked on their own; the title is left out, as a
-    title-only edit does not start a run."""
-    data = json.dumps({"body": pr.get("body") or "", "draft": bool(pr.get("draft"))}, sort_keys=True)
+    starts a new run: the description (outside the screenshots section, see
+    description()) and the draft state. A run publishes only while the pull
+    request still has the fingerprint it reviewed. The head and the diff are
+    checked on their own; the title is left out, as a title-only edit does
+    not start a run."""
+    data = json.dumps({"body": description(pr.get("body")), "draft": bool(pr.get("draft"))}, sort_keys=True)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def patches_fingerprint(files, changed_files=None):
+    """The fingerprint of a pull request's patch set: its file records from
+    `pulls/N/files` (the diff from the merge base to the head), sorted, each
+    with its name, its previous name, its status and its patch - or, for a
+    file without a patch (binary, too large), its blob SHA, so that a changed
+    binary still changes the fingerprint. None when GitHub did not list every
+    file (CHANGED_FILES, the pull request's count, is larger), as the patch
+    set is then not known in full."""
+    if changed_files is not None and int(changed_files) > len(files):
+        return None
+    entries = []
+    for record in files:
+        patch = record.get("patch")
+        entries.append({
+            "filename": record.get("filename") or "",
+            "previous_filename": record.get("previous_filename") or "",
+            "status": record.get("status") or "",
+            "patch": patch,
+            "sha": None if patch is not None else record.get("sha"),
+        })
+    entries.sort(key=lambda e: (e["filename"], e["previous_filename"], e["status"]))
+    data = json.dumps(entries, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+# The review settings a stored result depends on besides the pull request:
+# a result reviewed with other instructions, another model, other standards
+# or another diff policy is never carried over.
+CONFIG_KEYS = ("WORKFLOW_SHA", "MODEL", "STANDARDS_REF", "MAX_DIFF_LINES", "EXCLUDE_PATHS", "DOC_REPOS")
+
+
+def config_fingerprint(env):
+    data = json.dumps({key: env.get(key, "") for key in CONFIG_KEYS}, sort_keys=True)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+# The hidden second line of the Pre-check comment (report.sh writes it). The
+# fields after the outcome came with the carry-over; a line without them, from
+# an older version, is still read, and its result is never carried over.
+STATE_RE = re.compile(
+    r"^<!-- gi-pre-check-state event_time=(?P<event_time>[0-9TZ:-]{20}) fingerprint=(?P<fingerprint>[0-9a-f]{64}|none)"
+    r" head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}|none) outcome=(?P<outcome>[a-z]+)"
+    r"(?: merge_base=(?P<merge_base>[0-9a-f]{40}|none) patches=(?P<patches>[0-9a-f]{64}|none)"
+    r" config=(?P<config>[0-9a-f]{64}|none) reviewed=(?P<reviewed>[0-9a-f]{40}))? -->$")
+STATE_FIELDS = ("head", "outcome", "fingerprint", "base", "merge_base", "patches", "config", "reviewed")
+
+# The outcomes of a finished review, which a byte-identical pull request may
+# carry over to its new head. Not "invalid" or "skipped": they decide nothing.
+CARRYABLE = ("clean", "advisory", "changes", "human")
+
+
+def parse_state(line):
+    """The fields of a state line as a dict ("none" for a field the line does
+    not have), or None when LINE is not one."""
+    match = STATE_RE.match((line or "").strip())
+    if not match:
+        return None
+    state = {key: value or "none" for key, value in match.groupdict().items()}
+    if state["reviewed"] == "none":
+        state["reviewed"] = state["head"]
+    return state
+
+
+def load_pages(path):
+    """A JSON file, or the pages `gh api --paginate` printed one after another
+    (each a list), joined into one list."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read().strip()
+    decoder, items, index = json.JSONDecoder(), [], 0
+    while index < len(text):
+        value, index = decoder.raw_decode(text, index)
+        items += value if isinstance(value, list) else [value]
+        while index < len(text) and text[index].isspace():
+            index += 1
+    return items
 
 
 def main(argv):
     command = argv[1] if len(argv) > 1 else ""
     if command == "fingerprint":
         print(fingerprint(load(argv[2])))
+        return 0
+    if command == "patches":
+        changed = argv[3] if len(argv) > 3 and argv[3].isdigit() else None
+        try:
+            print(patches_fingerprint(load_pages(argv[2]), changed) or "none")
+        except (OSError, ValueError):
+            print("none")
+        return 0
+    if command == "carryable":
+        return 0 if len(argv) > 2 and argv[2] in CARRYABLE else 1
+    if command == "state":
+        state = parse_state(argv[2] if len(argv) > 2 else "")
+        if state:
+            print(" ".join(state[key] for key in STATE_FIELDS))
         return 0
     if command == "passes":
         return 0 if OUTCOMES.get(argv[2], (False, ""))[0] else 1

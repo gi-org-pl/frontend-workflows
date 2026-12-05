@@ -7,7 +7,10 @@ name: frontend-pre-check
 # script runs where. The logic lives in pre-check/, taken from the commit of
 # this workflow file (job.workflow_sha); the standards the reviewer checks
 # against are read as data from gi-org-pl/gi-tech-standards at standards_ref:
-#   gate    - gate.py decides; no secret, no checkout of the pull request
+#   gate    - gate.py decides; no secret, no checkout of the pull request.
+#             A head whose patch set, description and review settings are
+#             byte-identical to those of the stored result gets "carry":
+#             no analysis, the review job carries that result over
 #   analyse - context/collect.py gathers the context from the API, the
 #             reviewer runs with the secret, a read-only token and read-only
 #             tools, review/evidence.py measures its reading of the diff
@@ -110,6 +113,9 @@ jobs:
       verdict: ${{ steps.decide.outputs.verdict }}
       reason: ${{ steps.decide.outputs.reason }}
       fingerprint: ${{ steps.decide.outputs.fingerprint }}
+      config: ${{ steps.decide.outputs.config }}
+      patches: ${{ steps.decide.outputs.patches }}
+      base: ${{ steps.decide.outputs.base }}
     steps:
       - name: Check out the pre-check scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,6 +146,8 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           REPO: ${{ github.repository }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.actor }}
@@ -299,8 +307,9 @@ jobs:
       actions: read
     # One publisher per pull request at a time, across runs. GitHub does not
     # keep them in event order, so report.sh also refuses to publish for an
-    # event older than the one the Pre-check comment answers, or when the
-    # description or draft state changed since the gate (FINGERPRINT).
+    # event older than the one the Pre-check comment answers, when the
+    # description or draft state changed since the gate (FINGERPRINT), or when
+    # the base moved and changed the diff (a new merge base and other patches).
     # Review events write nothing and have their own group, so they never
     # replace a publisher waiting in this one; a newer review event cancels an
     # older one.
@@ -337,6 +346,9 @@ jobs:
           VERDICT: ${{ needs.gate.outputs.verdict }}
           GATE_REASON: ${{ needs.gate.outputs.reason }}
           FINGERPRINT: ${{ needs.gate.outputs.fingerprint }}
+          CONFIG: ${{ needs.gate.outputs.config }}
+          CARRY_PATCHES: ${{ needs.gate.outputs.patches }}
+          CARRY_BASE: ${{ needs.gate.outputs.base }}
           EVENT_TIME: ${{ github.event.pull_request.updated_at }}
           ANALYSE: ${{ needs.analyse.result }}
           ABORT: ${{ needs.analyse.outputs.abort }}

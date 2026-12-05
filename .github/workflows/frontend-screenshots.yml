@@ -326,7 +326,10 @@ jobs:
           echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$(git -C "$work" rev-parse HEAD)/$dir" >> "$GITHUB_OUTPUT"
 
       # Read just before it is written, so an edit made during the run is kept.
-      # An edit made with this token starts no workflow.
+      # An edit made with this token starts no workflow, so frontend-pre-check
+      # leaves this section out of its description fingerprint
+      # (pre-check/contracts.py, description): the edit neither supersedes a
+      # pre-check that is running nor makes a stored result stale.
       - name: Write the section into the description
         env:
           GH_TOKEN: ${{ github.token }}

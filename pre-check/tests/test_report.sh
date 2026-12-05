@@ -16,9 +16,21 @@ case "$args" in
   "api repos/gi-org-pl/x/pulls/1")
     head=$FAKE_HEAD
     if [ -n "${FAKE_HEAD_AFTER_LABEL:-}" ] && grep -q "issues/1/labels -f" "$FAKE_LOG"; then head=$FAKE_HEAD_AFTER_LABEL; fi
-    jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" \
-      --argjson d "${FAKE_DRAFT:-false}" '{head: {sha: $h}, base: {sha: $b}, draft: $d, body: $body}' ;;
-  *"issues/1/comments?per_page=100"*"head=("*) echo "${FAKE_STORED:-}" ;;
+    jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" --argjson d "${FAKE_DRAFT:-false}" \
+      --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b}, draft: $d, body: $body, changed_files: $n}' ;;
+  # The second line of the Pre-check comment, from FAKE_STORED: "head outcome
+  # fingerprint base [merge_base patches config reviewed]".
+  *"issues/1/comments?per_page=100"*"split("*)
+    if [ -n "${FAKE_STORED:-}" ]; then
+      read -r h o f b m p c r <<< "$FAKE_STORED"
+      echo "<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r} -->"
+    else
+      echo ""
+    fi ;;
+  *"issues/1/comments?per_page=100"*"| .id") echo "${FAKE_COMMENT_ID:-}" ;;
+  *"issues/comments/"*"--jq .body"*) printf '%s\n' "${FAKE_COMMENT:-}" ;;
+  *"compare/"*"merge_base_commit"*) echo "${FAKE_MERGE_BASE-$MB}" ;;
+  *"pulls/1/files?per_page=100"*) cat "${FAKE_FILES:-$FILES}" ;;
   *"issues/1/comments?per_page=100"*"event_time"*) echo "${FAKE_PUBLISHED_TIME:-}" ;;
   *"pulls/1/reviews"*) echo "${FAKE_REVIEWS:-[]}" ;;
   *"collaborators/"*"/permission"*) echo '{"permission": "write"}' ;;
@@ -45,6 +57,15 @@ HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 BASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 export REPO=gi-org-pl/x PR_NUMBER=1 HEAD_SHA BASE_SHA
 export FAKE_HEAD=$HEAD_SHA FAKE_BASE=$BASE_SHA FAKE_CHECK=success RUN_URL=https://github.com/gi-org-pl/x/actions/runs/1
+# The merge base of the reviewed diff and its patch set (contracts.py patches).
+MB=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+NEW_BASE=dddddddddddddddddddddddddddddddddddddddd
+OLD_HEAD=cccccccccccccccccccccccccccccccccccccccc
+FILES="$T/files.json" OTHER_FILES="$T/other-files.json"
+printf '%s\n' '[{"filename":"src/a.ts","status":"modified","sha":"1111111111111111111111111111111111111111","patch":"@@ -1 +1 @@\n-a\n+b"}]' > "$FILES"
+printf '%s\n' '[{"filename":"src/a.ts","status":"modified","sha":"1111111111111111111111111111111111111111","patch":"@@ -1 +1 @@\n-a\n+c"}]' > "$OTHER_FILES"
+CONFIG=9999999999999999999999999999999999999999999999999999999999999999
+export MB FILES CONFIG
 
 failures=0
 check() { # name expected-exit command...
@@ -69,8 +90,9 @@ decisions='{"data_structures":[],"state":[],"api_contracts":[],"ux_behaviours":[
 mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
 echo '{"body": "", "draft": false}' > "$T/pr.json"
 FP=$(python3 "$HERE/contracts.py" fingerprint "$T/pr.json")
+PATCHES=$(python3 "$HERE/contracts.py" patches "$FILES" 1)
 cat > "$T/scope.json" << EOF
-{"head":"$HEAD_SHA","base":"$BASE_SHA","fingerprint":"$FP","standards":"$HEAD_SHA","reviewed":["src/a.ts"],"file_count":1,"diff_lines":3,
+{"head":"$HEAD_SHA","base":"$BASE_SHA","merge_base":"$MB","patches":"$PATCHES","fingerprint":"$FP","standards":"$HEAD_SHA","reviewed":["src/a.ts"],"file_count":1,"diff_lines":3,
  "max_diff_lines":3000,"unlisted":0,"truncated":false,"not_reviewed":[],"excluded":[],"excluded_lines":0,"safe_assets":[],
  "unreviewable":[],"human_paths":[],"workflow_changes":[],"renamed":[],"issues":[],"figma":[],"docs":[],
  "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]}}
@@ -116,8 +138,28 @@ mk_result '[]'
 check "a push right after the label: the label comes off again" 0 env FAKE_HEAD_AFTER_LABEL=cccccccccccccccccccccccccccccccccccccccc bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 [ "$(grep "labels" "$FAKE_LOG" | tail -1 | grep -c -- "-X DELETE")" = 1 ] || { echo "FAIL stale label left after a push"; failures=$((failures + 1)); }
 
-check "a moved base fails and does not publish the result" 1 env FAKE_BASE=dddddddddddddddddddddddddddddddddddddddd bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
-posted_has "base branch moved" || { echo "FAIL base moved comment"; failures=$((failures + 1)); }
+# A base that moves on with other merges: the diff of the pull request (from
+# the merge base to the head) is what was reviewed as long as the merge base
+# or, failing that, the patch set is the same.
+check "a moved base with the same merge base publishes" 0 env FAKE_BASE=$NEW_BASE bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+labelled "pre-check: clean" || { echo "FAIL same merge base not published"; failures=$((failures + 1)); }
+if grep -q "pulls/1/files" "$FAKE_LOG"; then echo "FAIL the patch set was read although the merge base matched"; failures=$((failures + 1)); fi
+[ "$(grep -c "compare/" "$FAKE_LOG")" = 1 ] || { echo "FAIL an accepted base was asked about again"; failures=$((failures + 1)); }
+check "a moved merge base with the same patches publishes" 0 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+labelled "pre-check: clean" || { echo "FAIL same patches not published"; failures=$((failures + 1)); }
+check "a moved base that changed the patches fails and does not publish the result" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_FILES="$OTHER_FILES" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+posted_has "base branch moved and changed the diff" || { echo "FAIL base moved comment"; failures=$((failures + 1)); }
+if labelled "pre-check: clean"; then echo "FAIL a changed diff was published"; failures=$((failures + 1)); fi
+check "a moved base whose merge base cannot be read falls back to the patches" 0 env FAKE_BASE=$NEW_BASE FAKE_FAIL="compare/" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+check "a moved base when GitHub did not list every file fails" 1 env FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_CHANGED=2 bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+
+# The screenshots workflow writes its section into the description with its
+# own token, which starts no run: that edit does not supersede the review.
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+SECTION=$(printf '\n\n<!-- screenshots:start -->\n## Screenshots\n\nTaken on `aaaaaaa`.\n<!-- screenshots:end -->\n')
+check "the screenshots section written during the review does not supersede it" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" FAKE_BODY="$SECTION" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+labelled "pre-check: clean" || { echo "FAIL screenshots edit superseded the review"; failures=$((failures + 1)); }
+check "an edit outside the screenshots section still supersedes it" 1 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" FAKE_BODY="text$SECTION" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 
 check "a pull request turned draft meanwhile gets nothing published" 1 env FAKE_DRAFT=true bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 if grep -q "issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL draft run posted"; failures=$((failures + 1)); fi
@@ -150,7 +192,7 @@ posted_has "## Pre-check: ❌ not finished · the reviewer did not complete" || 
 mk_result '[]'
 older="EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT=$FP RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 check "the newest event publishes and records its time" 0 env EVENT_TIME=2026-10-21T10:05:00Z FINGERPRINT="$FP" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
-posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
+posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$HEAD_SHA -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
 [ "$(sed -n 1p "$FAKE_POSTED")" = "<!-- gi-pre-check -->" ] || { echo "FAIL marker not first"; failures=$((failures + 1)); }
 check "an older publisher after a newer one, same head, same text: superseded" 1 env FAKE_PUBLISHED_TIME=2026-10-21T10:05:00Z bash -c "$older"
 if grep -q "comments -F\|comments/.* -F\|labels" "$FAKE_LOG" || [ -e "$FAKE_POSTED" ]; then echo "FAIL superseded run wrote"; failures=$((failures + 1)); fi
@@ -180,7 +222,11 @@ check "review event: a stored skip stays failing" 1 recheck FAKE_STORED="$HEAD_S
 check "review event: no stored result for the head does not pass" 1 recheck FAKE_STORED="cccccccccccccccccccccccccccccccccccccccc human $FP $BASE_SHA"
 check "review event: a comment of an older version (no stored head) does not pass" 1 recheck FAKE_STORED=""
 check "review event: an older head never turns green" 1 recheck FAKE_HEAD=cccccccccccccccccccccccccccccccccccccccc FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
-check "review event: a moved base does not pass on the old result" 1 recheck FAKE_BASE=dddddddddddddddddddddddddddddddddddddddd FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "review event: a moved base does not pass on a result without a merge base" 1 recheck FAKE_BASE=$NEW_BASE FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "review event: a moved base with the same merge base passes" 0 recheck FAKE_BASE=$NEW_BASE FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA"
+check "review event: a moved merge base with the same patches passes" 0 recheck FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA"
+check "review event: a moved base that changed the patches does not pass" 1 recheck FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_FILES="$OTHER_FILES" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA"
+check "review event: the screenshots section does not count as a description change" 0 recheck FAKE_BODY="$SECTION" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
 check "review event: a stored result that names no base does not pass" 1 recheck FAKE_STORED="$HEAD_SHA clean $FP none"
 check "review event: a changed description does not pass on the old result" 1 recheck FAKE_BODY="edited" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
 check "review event: a pre-check of the head still going is waited for and then decides" 1 recheck FAKE_RUNNING=1 FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
@@ -199,6 +245,46 @@ if [ "$(uname -s | cut -c1-5)" != MINGW ]; then
   posted_has "The check passes: a person who can write to the repository approved this commit" || { echo "FAIL approved comment"; failures=$((failures + 1)); }
 fi
 check "publish: a review event dispatches to recheck" 0 env GATE=success VERDICT=review ANALYSE=skipped FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA" bash "$HERE/report.sh" publish
+
+# Carry-over: the gate found the patch set, the description and the review
+# settings of this head byte-identical to those of the stored result of an
+# older head (gate.py carry_over). No new review: the stored outcome holds for
+# this head, the comment says so, and the check ends as that outcome does.
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+STORED_COMMENT=$(printf '<!-- gi-pre-check -->\n<!-- gi-pre-check-state event_time=2026-10-21T09:00:00Z fingerprint=%s head=%s base=%s outcome=clean merge_base=%s patches=%s config=%s reviewed=%s -->\n## Pre-check: ✅ clean · no findings\n\nStored summary.\n\n<sub>AI pre-check of `ccccccc`</sub>' "$FP" "$OLD_HEAD" "$BASE_SHA" "$MB" "$PATCHES" "$CONFIG" "$OLD_HEAD")
+carry() { # outcome, then env assignments
+  local stored_outcome="$1"
+  shift
+  env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+    FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD $stored_outcome $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" "$@" bash "$HERE/report.sh" carry
+}
+check "carry: a stored clean result passes on the new head" 0 carry clean
+posted_has "gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$OLD_HEAD -->" || { echo "FAIL carried state line"; failures=$((failures + 1)); }
+posted_has "Carried over to \`aaaaaaa\` without a new review" || { echo "FAIL carried note"; failures=$((failures + 1)); }
+posted_has "Stored summary." || { echo "FAIL carried comment lost its content"; failures=$((failures + 1)); }
+[ "$(grep -c "gi-pre-check-state" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two state lines"; failures=$((failures + 1)); }
+grep -q "issues/comments/42 -F" "$FAKE_LOG" || { echo "FAIL carried comment not updated in place"; failures=$((failures + 1)); }
+labelled "pre-check: clean" || { echo "FAIL carried label"; failures=$((failures + 1)); }
+check "carry: stored changes stay failing" 1 carry changes
+labelled "pre-check: changes" || { echo "FAIL carried changes label"; failures=$((failures + 1)); }
+check "carry: stored advisory passes" 0 carry advisory
+check "carry: stored human passes where the rule requires a current-head approval" 0 carry human
+check "carry: stored human fails without an approval of the new head or a rule" 1 carry human FAKE_GATE=""
+check "carry: a stored result that decided nothing is not carried over" 1 carry invalid
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL invalid carried"; failures=$((failures + 1)); }
+check "carry: a stored result that changed after the gate is not carried over" 1 carry clean CARRY_PATCHES=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL changed stored result carried"; failures=$((failures + 1)); }
+check "carry: other review settings since the gate are not carried over" 1 carry clean CONFIG=8888888888888888888888888888888888888888888888888888888888888888
+check "carry: a description edited after the gate is superseded" 1 carry clean FAKE_BODY="edited"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL superseded carry wrote"; failures=$((failures + 1)); }
+check "carry: a base that moved after the gate and changed the patches is not carried over" 1 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_FILES="$OTHER_FILES"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL changed diff carried"; failures=$((failures + 1)); }
+check "carry: a base that moved after the gate with the same patches is carried over" 0 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE
+check "carry: a pull request that moved on publishes nothing" 0 carry clean FAKE_HEAD=$OLD_HEAD
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL moved head carried"; failures=$((failures + 1)); }
+check "carry: an incomplete reading of the gate is not carried over" 1 carry clean CARRY_BASE=""
+check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_COMMENT_ID=""
+check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYSE=skipped EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" bash "$HERE/report.sh" publish
 
 # The review job's dispatch (report.sh publish) for every way the gate and the
 # analysis can end.

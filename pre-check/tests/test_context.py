@@ -412,6 +412,7 @@ class CollectTest(unittest.TestCase):
             "repos/gi-org-pl/app/pulls/1/files*": [f("src/a.ts")],
             "graphql": {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}},
             "repos/gi-org-pl/app/git/trees/*": {"tree": [], "truncated": False},
+            "repos/gi-org-pl/app/compare/{}...{}?per_page=1".format("b" * 40, head): {"merge_base_commit": {"sha": "d" * 40}},
         }
 
     def test_scope_matches_its_schema(self):
@@ -423,6 +424,29 @@ class CollectTest(unittest.TestCase):
             with open(os.path.join(env["CTX"], "scope.json"), encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["reviewed"], ["src/a.ts"])
             self.assertEqual(scope["fingerprint"], contracts.fingerprint({"body": "", "draft": False}))
+
+    def test_scope_records_the_merge_base_and_the_patch_set(self):
+        # What the publisher compares when the base moves, and what a later
+        # head is compared with before this result is carried over to it.
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = collect.collect(FakeGitHub(self.routes()), self.env(tmp))
+        self.assertEqual(scope["merge_base"], "d" * 40)
+        self.assertEqual(scope["patches"], contracts.patches_fingerprint([f("src/a.ts")]))
+
+    def test_without_the_merge_base_the_patch_set_is_still_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            routes = self.routes()
+            del routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format("b" * 40, "a" * 40)]
+            scope = collect.collect(FakeGitHub(routes), self.env(tmp))
+        self.assertEqual(scope["merge_base"], "")
+        self.assertEqual(len(scope["patches"]), 64)
+
+    def test_no_patch_set_when_github_did_not_list_every_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            routes = self.routes()
+            routes["repos/gi-org-pl/app/pulls/1"]["changed_files"] = 2
+            scope = collect.collect(FakeGitHub(routes), self.env(tmp))
+        self.assertEqual(scope["patches"], "")
 
     def test_stale_head_aborts(self):
         with tempfile.TemporaryDirectory() as tmp:

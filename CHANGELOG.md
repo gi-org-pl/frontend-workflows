@@ -5,7 +5,7 @@ policy](docs/INDEX.md#versioning).
 
 ## Unreleased
 
-Minor: a new workflow; callers of the other workflows change nothing.
+Minor: a new workflow, and a pre-check that keeps reviews whose content did not change; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -19,6 +19,24 @@ Minor: a new workflow; callers of the other workflows change nothing.
   publishing job runs no code of the caller. Callers grant `contents: write` and `pull-requests: write`; no secret.
   Usage: [docs/screenshots/SCREENSHOTS.md](docs/screenshots/SCREENSHOTS.md).
 - `ci`: also runs Node tests (`tests/test_*.mjs`, `node --test`).
+- **`frontend-pre-check.yml`: reviews whose content did not change are kept.** Callers change nothing (no new input,
+  permission or secret); adopting it is a bump of the pinned SHA, and the first run after the bump reviews in full.
+  - **A moving base branch no longer throws a review away.** The publisher used to refuse a result when the base
+    commit moved during the review ("not current · the base branch moved"). It now records the merge base and the
+    patch set it reviewed, and publishes when the merge base of the head is unchanged, or when the patch of every file
+    is byte-identical. Only a moved base that changed the diff still fails. Review events (`pull_request_review`)
+    apply the same rule to a stored result.
+  - **Carry-over to a byte-identical head.** When a new head (a merge of the base branch, a rebase) leaves the patch
+    set, the description and the review settings byte-identical to those of the stored result, the gate answers
+    `carry`: no analysis and no model; the review job carries the stored outcome over to the new head, notes it in
+    the Pre-check comment and ends the check exactly as that outcome. Any difference reviews as before; a re-run
+    always reviews from scratch. The hidden state line of the Pre-check comment gains `merge_base`, `patches`,
+    `config` and `reviewed`.
+  - **The screenshots section does not count as a description change.** The section that `frontend-screenshots.yml`
+    writes between `<!-- screenshots:start -->` and `<!-- screenshots:end -->` is left out of the description
+    fingerprint, so that edit - made with the workflow token, which starts no new run - no longer supersedes a running
+    pre-check and leaves the check red.
+  Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#carry-over-to-a-byte-identical-head).
 
 ## 2.2.0 - 2026-11-05
 

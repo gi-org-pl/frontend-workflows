@@ -29,7 +29,7 @@ def finding(severity="non-blocking", title="t", body="b", **extra):
 
 
 def scope(**extra):
-    data = {"head": "a" * 40, "base": "b" * 40, "fingerprint": "f" * 64, "standards": "c" * 40, "max_diff_lines": 3000, "diff_lines": 10,
+    data = {"head": "a" * 40, "base": "b" * 40, "merge_base": "b" * 40, "patches": "e" * 64, "fingerprint": "f" * 64, "standards": "c" * 40, "max_diff_lines": 3000, "diff_lines": 10,
             "file_count": 1, "unlisted": 0, "truncated": False, "reviewed": ["src/a.ts"], "not_reviewed": [],
             "excluded": [], "excluded_lines": 0, "safe_assets": [], "unreviewable": [], "human_paths": [],
             "workflow_changes": [], "renamed": [], "hunks": {"src/a.ts": [{"LEFT": [1, 5], "RIGHT": [1, 9]}]},

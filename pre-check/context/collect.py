@@ -101,6 +101,15 @@ def collect(gh, env):
     with open(os.path.join(ctx_dir, "diff.patch"), "w", encoding="utf-8") as fh:
         fh.write(patch)
     unlisted = max(0, int(pr.get("changed_files", 0)) - len(files))
+    # What the reviewed diff is a diff from, and the patch set itself: the
+    # publisher compares them with the pull request when its base branch has
+    # moved meanwhile, and a later head carries this result over only with the
+    # same patch set (gate.carry_over).
+    try:
+        merge_base = str(gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, base, head))["merge_base_commit"]["sha"])
+    except (github.GitHubError, KeyError, TypeError):
+        merge_base = ""  # the publisher then compares the patch set only
+    patches = contracts.patches_fingerprint(files, pr.get("changed_files", 0)) or ""
     if unlisted:
         ctx.notes.append("GitHub lists at most 3000 files of a pull request: {} of its {} changed files were not listed and not reviewed.".format(unlisted, pr["changed_files"]))
 
@@ -130,7 +139,8 @@ def collect(gh, env):
                                capture_output=True, text=True, check=True).stdout.strip()
     scope = dict(classification)
     scope.update({
-        "head": head, "base": base, "fingerprint": contracts.fingerprint(pr), "standards": standards, "max_diff_lines": int(env.get("MAX_DIFF_LINES", "3000")),
+        "head": head, "base": base, "merge_base": merge_base, "patches": patches,
+        "fingerprint": contracts.fingerprint(pr), "standards": standards, "max_diff_lines": int(env.get("MAX_DIFF_LINES", "3000")),
         "unlisted": unlisted, "truncated": bool(classification["not_reviewed"]) or unlisted > 0,
         "issues": issues, "figma": figma, "docs": docs, "repo_docs": guide,
         "cut_sources": ctx.cut_sources, "unread_context": ctx.unread, "notes": ctx.notes,

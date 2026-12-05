@@ -225,6 +225,55 @@ class CompactCommentTest(unittest.TestCase):
         self.assertNotIn("6. step 5", comment)
 
 
+class CarriedTest(unittest.TestCase):
+    """A result carried over to a byte-identical head: the stored comment with
+    a line under the heading, nothing of it reviewed or rendered again."""
+
+    STATE = ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint=none head={0} base=none "
+             "outcome=clean -->").format("c" * 40)
+
+    def stored(self):
+        comment, _ = typical_comment()
+        lines = comment.split("\n")
+        return "\n".join([lines[0], self.STATE] + lines[1:])
+
+    def test_the_stored_comment_is_kept_with_a_line_that_says_so(self):
+        stored = self.stored()
+        carried = render.carried(stored, "a" * 40, "c" * 40)
+        lines = carried.split("\n")
+        self.assertEqual(lines[0], render.MARKER)
+        self.assertTrue(lines[1].startswith("## Pre-check: ✅ passed"))
+        self.assertTrue(lines[3].startswith(render.CARRIED + "Carried over to `aaaaaaa` without a new review"))
+        self.assertIn("`ccccccc`, which was reviewed", lines[3])
+        self.assertNotIn("gi-pre-check-state", carried)
+        # Everything else - findings, links, the footer - as it was.
+        self.assertEqual(carried.replace(lines[3] + "\n\n", ""), stored.replace(self.STATE + "\n", ""))
+
+    def test_a_second_carry_over_replaces_the_line(self):
+        once = render.carried(self.stored(), "a" * 40, "c" * 40)
+        twice = render.carried(once, "d" * 40, "c" * 40)
+        self.assertEqual(twice.count(render.CARRIED), 1)
+        self.assertIn("Carried over to `ddddddd`", twice)
+        self.assertEqual(twice, render.carried(self.stored(), "d" * 40, "c" * 40))
+
+    def test_the_same_head_is_kept_rather_than_carried_over(self):
+        kept = render.carried(self.stored(), "c" * 40, "c" * 40)
+        self.assertIn(render.CARRIED + "Kept without a new review", kept)
+        self.assertNotIn("Carried over", kept)
+
+    def test_the_needs_a_person_status_is_that_of_the_new_head(self):
+        res = copy.deepcopy(typical.RESULT)
+        sc = copy.deepcopy(typical.SCOPE)
+        sc["workflow_changes"] = [".github/workflows/ci.yml"]
+        with mock.patch.dict(os.environ, dict(typical.ENV, APPROVAL_GATE="approved")):
+            comment, _ = render.render(res, sc, outcome(res, sc), "full")
+        self.assertIn(render.HUMAN_STATUS["approved"], comment)
+        with mock.patch.dict(os.environ, {"APPROVAL_GATE": "none"}):
+            carried = render.carried(comment, "a" * 40, "c" * 40)
+        self.assertNotIn(render.HUMAN_STATUS["approved"], carried)
+        self.assertIn(render.HUMAN_STATUS["none"], carried)
+
+
 if __name__ == "__main__":
     if "--update" in sys.argv:
         os.makedirs(os.path.dirname(SNAPSHOT), exist_ok=True)
