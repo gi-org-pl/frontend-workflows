@@ -3,6 +3,23 @@
 All notable changes to the workflows of this repository. Versions follow [the versioning
 policy](docs/INDEX.md#versioning).
 
+## Unreleased
+
+Minor: a new workflow; callers of the other workflows change nothing.
+
+- **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
+  a static build and app routes from a build, at up to five viewport widths, in Chromium inside Playwright's Docker
+  image of the caller's version, with reduced motion, a fixed clock, locale and time zone, and an optional module of
+  the caller that answers the app's API with test data. What to capture comes from the inputs of a run by hand, from
+  a fenced `screenshots` block of the description, or from the stories in the folders the pull request changes. With
+  a pull request the pictures are committed to the caller's `pr-assets` branch and written into the description
+  between `<!-- screenshots:start -->` and `<!-- screenshots:end -->`. The capture runs on `runs_on` (default
+  `gi-mini-arm64`) and only for a run by hand or a pull request from a branch of the caller's repository, never a
+  fork or Dependabot; the publishing job runs on a GitHub-hosted runner with no code of the caller. Callers grant
+  `contents: write` and `pull-requests: write`; no secret. Usage:
+  [docs/screenshots/SCREENSHOTS.md](docs/screenshots/SCREENSHOTS.md).
+- `ci`: also runs Node tests (`tests/test_*.mjs`, `node --test`).
+
 ## 2.2.0 - 2026-11-05
 
 Minor: two new workflows; callers of `frontend-pre-check.yml` change nothing.
