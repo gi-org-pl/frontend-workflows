@@ -67,7 +67,11 @@ is created with the first pictures when it is missing. The description gets a se
 added at the end - with every picture referenced by the commit that added it
 (`https://github.com/<owner>/<repo>/blob/<commit>/<path>?raw=true`), the commit it was taken on and the run. Up to
 four pictures are shown in the open, more are folded per story or route. The description is read right before it is
-written, so an edit made during the run is kept; an edit made with the workflow token starts no workflow. A run that
+written, so an edit made during the run is kept; an edit made with the workflow token starts no workflow. The
+[pre-check](../pre-check/PROCESS.md#when-it-does-not-review) leaves this section out of its description fingerprint,
+so writing it neither supersedes a pre-check that is running nor makes its result stale, and the pre-check's reviewer
+reads a fixed line in its place. Only a section of the exact shape this workflow writes counts as the section; text a
+person puts between the markers, or a second pair of markers, makes the whole description count again. A run that
 captured nothing publishes nothing.
 
 ## Security

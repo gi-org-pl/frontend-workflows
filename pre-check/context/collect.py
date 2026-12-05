@@ -59,17 +59,21 @@ SPECIAL_MODES = ("120000", "160000")
 
 def special_paths(gh, ctx, repo, head, base, files):
     """The changed paths that are a symlink or a submodule at the head or the
-    base commit. GitHub's file records carry no mode, so the trees are read; a
-    tree too large to list goes to cut_sources, so the result needs a person."""
+    base commit, and the modes of the changed paths at the head
+    (contracts.tree_modes; None when the head tree is too large to list).
+    GitHub's file records carry no mode, so the trees are read; a tree too
+    large to list goes to cut_sources, so the result needs a person."""
     paths = {f.get("filename") for f in files} | {f["previous_filename"] for f in files if f.get("previous_filename")}
-    special = set()
+    special, modes = set(), None
     for sha in (head, base):
         tree = gh.api("repos/{}/git/trees/{}?recursive=1".format(repo, sha))
         if tree.get("truncated"):
             ctx.cut_sources.append("the file modes of commit {} (its tree is too large to list)".format(sha[:7]))
         special |= {item["path"] for item in tree.get("tree", [])
                     if item.get("path") in paths and item.get("mode") in SPECIAL_MODES}
-    return special
+        if sha == head:
+            modes = contracts.tree_modes(tree, files)
+    return special, modes
 
 
 def collect(gh, env):
@@ -84,7 +88,11 @@ def collect(gh, env):
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     if head != env["HEAD_SHA"]:
         raise Abort("outdated")
-    pr_text = "Title: {}\n\n{}".format(pr.get("title", ""), pr.get("body") or "(empty)")
+    # The description as the fingerprint covers it: the screenshots section,
+    # which does not count as a change, is not read either (a stand-in says
+    # that it is there).
+    pr_text = "Title: {}\n\n{}".format(pr.get("title", ""),
+                                        contracts.reviewed_description(pr.get("body"), repo) or "(empty)")
     with open(os.path.join(ctx_dir, "pr.md"), "w", encoding="utf-8") as fh:
         fh.write("# Pull request {}#{}\n\nHead commit {}, base commit {}. Title and description, as written by the author:\n\n".format(repo, number, head, base))
         fh.write(ctx.quote("pull request description", pr_text, documents.MAX_BODY_BYTES))
@@ -92,7 +100,7 @@ def collect(gh, env):
 
     files = gh.api("repos/{}/pulls/{}/files?per_page=100".format(repo, number), paginate=True)
     excludes = [p for p in env.get("EXCLUDE_PATHS", "").splitlines() if p.strip()]
-    special = special_paths(gh, ctx, repo, head, base, files)
+    special, modes = special_paths(gh, ctx, repo, head, base, files)
     try:
         classification, patch = diff.classify(files, excludes, int(env.get("MAX_DIFF_LINES", "3000")), diff.MAX_PATCH_BYTES,
                                               special)
@@ -101,6 +109,15 @@ def collect(gh, env):
     with open(os.path.join(ctx_dir, "diff.patch"), "w", encoding="utf-8") as fh:
         fh.write(patch)
     unlisted = max(0, int(pr.get("changed_files", 0)) - len(files))
+    # What the reviewed diff is a diff from, and the patch set itself: the
+    # publisher compares them with the pull request when its base branch has
+    # moved meanwhile, and a later head carries this result over only with the
+    # same patch set (gate.carry_over).
+    try:
+        merge_base = str(gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, base, head))["merge_base_commit"]["sha"])
+    except (github.GitHubError, KeyError, TypeError):
+        merge_base = ""  # the publisher then compares the patch set only
+    patches = (contracts.patches_fingerprint(files, pr.get("changed_files", ""), modes) or "") if modes is not None else ""
     if unlisted:
         ctx.notes.append("GitHub lists at most 3000 files of a pull request: {} of its {} changed files were not listed and not reviewed.".format(unlisted, pr["changed_files"]))
 
@@ -130,7 +147,8 @@ def collect(gh, env):
                                capture_output=True, text=True, check=True).stdout.strip()
     scope = dict(classification)
     scope.update({
-        "head": head, "base": base, "fingerprint": contracts.fingerprint(pr), "standards": standards, "max_diff_lines": int(env.get("MAX_DIFF_LINES", "3000")),
+        "head": head, "base": base, "merge_base": merge_base, "patches": patches,
+        "fingerprint": contracts.fingerprint(pr), "standards": standards, "max_diff_lines": int(env.get("MAX_DIFF_LINES", "3000")),
         "unlisted": unlisted, "truncated": bool(classification["not_reviewed"]) or unlisted > 0,
         "issues": issues, "figma": figma, "docs": docs, "repo_docs": guide,
         "cut_sources": ctx.cut_sources, "unread_context": ctx.unread, "notes": ctx.notes,

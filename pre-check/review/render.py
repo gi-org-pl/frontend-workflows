@@ -14,7 +14,8 @@ each checked by allowed_link().
 Usage:
   render.py RESULT_JSON SCOPE_JSON EVALUATION_JSON OUT_DIR   writes comment.md and inline.json
   render.py withheld EVALUATION_JSON OUT_DIR                 writes the notice that replaces a withheld result
-Environment: HEAD_SHA, RUN_URL, MODEL, WORKFLOW_SHA, COVERAGE.
+  render.py carried COMMENT_MD REVIEWED_SHA OUT_DIR          writes the stored comment carried over to HEAD_SHA
+Environment: HEAD_SHA, RUN_URL, MODEL, WORKFLOW_SHA, COVERAGE, APPROVAL_GATE.
 """
 
 import hashlib
@@ -204,21 +205,23 @@ def headline(evaluation):
     return "## Pre-check: {} · {}".format(text, count_line(evaluation))
 
 
+HUMAN_STATUS = {
+    "current-head": ("The check passes: a person's review and approval of this commit is the gate, as the base "
+                     "branch requires. This is not an approval."),
+    "approved": ("The check passes: a person who can write to the repository approved this commit. The pre-check "
+                 "itself does not approve."),
+    "none": ("The check fails until a person who can write to the repository, other than the author, approves this "
+             "commit; the approval turns it green. The base branch does not require such an approval itself (see "
+             "the pre-check process, Approval)."),
+}
+
+
 def human_status():
     """What "needs a person" means for the check here: report.sh has read the
     rules of the base branch and the approvals before rendering
     (APPROVAL_GATE). The text also holds after a later approval, which turns
     the check green without a new comment."""
-    gate = os.environ.get("APPROVAL_GATE")
-    if gate == "current-head":
-        return ("The check passes: a person's review and approval of this commit is the gate, as the base branch "
-                "requires. This is not an approval.")
-    if gate == "approved":
-        return ("The check passes: a person who can write to the repository approved this commit. The pre-check "
-                "itself does not approve.")
-    return ("The check fails until a person who can write to the repository, other than the author, approves this "
-            "commit; the approval turns it green. The base branch does not require such an approval itself (see "
-            "the pre-check process, Approval).")
+    return HUMAN_STATUS.get(os.environ.get("APPROVAL_GATE"), HUMAN_STATUS["none"])
 
 
 def status_lines(evaluation):
@@ -379,7 +382,55 @@ def withheld_notice():
             + footer() + "\n")
 
 
+CARRIED = "<!-- gi-pre-check-carried -->"
+
+
+def carried(comment, head, reviewed):
+    """The stored Pre-check comment of commit REVIEWED, carried over to HEAD
+    without a new review (report.sh carry): the same findings, decisions,
+    links and footer, all of the reviewed commit, with a line under the
+    heading that says so. The marker and the state line are dropped -
+    report.sh writes a new state line - and so is the line of an earlier
+    carry-over. A "needs a person" status is replaced with the one for HEAD:
+    those texts are fixed (HUMAN_STATUS), and the reviewer's escaped text
+    cannot contain them."""
+    head = re.sub(r"[^0-9a-f]", "", head)[:40]
+    reviewed = re.sub(r"[^0-9a-f]", "", reviewed)[:40]
+    lines = comment.replace("\r\n", "\n").split("\n")
+    if lines and lines[0] == MARKER:
+        lines = lines[1:]
+    if lines and lines[0].startswith("<!-- gi-pre-check-state "):
+        lines = lines[1:]
+    text = "\n".join(lines)
+    text = re.sub(r"^" + re.escape(CARRIED) + r".*\n\n?", "", text, flags=re.MULTILINE)
+    for status in HUMAN_STATUS.values():
+        text = text.replace(status, human_status())
+    if head == reviewed:
+        note = ("{}Kept without a new review: the changes (the patch of every file) and the description of `{}` are "
+                "byte-identical to those it was reviewed with. Use \"Re-run all jobs\" on the run to review it from "
+                "scratch.").format(
+                    CARRIED, head[:7])
+    else:
+        note = ("{}Carried over to `{}` without a new review: its changes (the patch of every file) and its "
+                "description are byte-identical to those of `{}`, which was reviewed. The findings and their links "
+                "refer to `{}`. Use \"Re-run all jobs\" on the run to review `{}` from scratch.").format(
+                    CARRIED, head[:7], reviewed[:7], reviewed[:7], head[:7])
+    lines = text.split("\n")
+    at = next((i for i, line in enumerate(lines) if line.startswith("## Pre-check:")), None)
+    if at is None:
+        lines = [note, ""] + lines
+    else:
+        lines = lines[:at + 1] + ["", note] + lines[at + 1:]
+    return MARKER + "\n" + "\n".join(lines).rstrip("\n") + "\n"
+
+
 def main(argv):
+    if len(argv) == 5 and argv[1] == "carried":
+        with open(argv[2], encoding="utf-8") as fh:
+            comment = fh.read()
+        with open(os.path.join(argv[4], "comment.md"), "w", encoding="utf-8") as fh:
+            fh.write(carried(comment, os.environ.get("HEAD_SHA", ""), argv[3]))
+        return 0
     if len(argv) == 4 and argv[1] == "withheld":
         with open(os.path.join(argv[3], "comment.md"), "w", encoding="utf-8") as fh:
             fh.write(withheld_notice())

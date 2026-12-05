@@ -5,8 +5,15 @@ In Python rather than Bash because it is decision logic - input shapes, the
 eligibility rules, the run limit - and tests/test_gate.py exercises every
 branch of it without GitHub.
 
-Verdicts (written to GITHUB_OUTPUT as verdict= and reason=):
+Verdicts (written to GITHUB_OUTPUT as verdict= and reason=, with the
+fingerprint of the description, the fingerprint of the review settings and,
+for carry, the patch set and the base it was taken against):
   run     review the pull request
+  carry   the pull request's patch set, description and review settings are
+          byte-identical to those of the stored result (a merge of the base
+          branch or a rebase that changed nothing the pull request shows):
+          the review job carries that result over to the new head, with no
+          new review (see carry_over)
   queue   a merge queue entry; the review job checks its pull requests
   review  a pull_request_review event; the review job derives the check of
           the current head again from the stored result, with no new review
@@ -83,8 +90,9 @@ def runs_last_hour(gh, env, now):
     return count
 
 
-def decide(gh, env, now=None, sleep=time.sleep):
-    """Returns (verdict, reason)."""
+def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
+    """Returns (verdict, reason). For carry, OUTPUTS (a dict) receives what
+    carry_over found."""
     event = env.get("EVENT", "")
     if event == "merge_group":
         return "queue", "a merge queue entry; its pull requests must have passed the pre-check on their heads."
@@ -112,6 +120,13 @@ def decide(gh, env, now=None, sleep=time.sleep):
         return "skip", "the person who triggered the run has no write access."
     if env.get("ACTION") == "edited":
         sleep(30)  # debounce: a newer edit within this time cancels this gate
+    carried = carry_over(gh, env)
+    if carried:
+        if outputs is not None:
+            outputs.update(carried)
+        return "carry", ("the changes and the description are byte-identical to those of commit {}, reviewed with the "
+                         "outcome {}; that result is carried over without a new review. Use \"Re-run all jobs\" to "
+                         "review it again.").format(carried["reviewed"][:7], carried["outcome"])
     try:
         runs = runs_last_hour(gh, env, now or datetime.datetime.now(datetime.timezone.utc))
     except github.GitHubError:
@@ -120,6 +135,58 @@ def decide(gh, env, now=None, sleep=time.sleep):
     if runs > limit:
         return "block", "this pull request had {} pre-check runs in the last hour, more than {}; re-run the job later.".format(runs, limit)
     return "run", "reviewing."
+
+
+MARKER = "<!-- gi-pre-check -->"
+
+
+def stored_state(comments):
+    """The state line of the Pre-check comment (contracts.parse_state), from
+    the comment the workflow wrote (github-actions[bot], starting with the
+    marker); its second line, which only the workflow writes. None when there
+    is none."""
+    for comment in comments:
+        body = comment.get("body") or ""
+        if (comment.get("user") or {}).get("login") == "github-actions[bot]" and body.startswith(MARKER):
+            lines = body.split("\n")
+            return contracts.parse_state(lines[1]) if len(lines) > 1 else None
+    return None
+
+
+def carry_over(gh, env):
+    """Whether the result stored for an earlier head holds for this one
+    unchanged: the stored outcome is one of a finished review
+    (contracts.CARRYABLE), and the pull request's patch set (every file
+    record of `pulls/N/files`: name, status, patch, and the mode of each path
+    at the head), its description outside the screenshots section, its draft
+    state and the review settings are byte-identical to those the stored
+    result was reviewed with. Returns what
+    the review job needs to carry it over, or None: on any difference, on a
+    re-run (a re-run of all jobs always reviews), when the pull request has
+    moved on from the event's head, when GitHub did not list every file or the
+    head tree is too large to list, and when anything cannot be read - each of
+    which means a normal review."""
+    if env.get("RUN_ATTEMPT", "1") != "1":
+        return None
+    repo, number = env["REPO"], env.get("PR_NUMBER", "")
+    try:
+        pr = gh.api("repos/{}/pulls/{}".format(repo, number))
+        if not env.get("HEAD_SHA") or pr["head"]["sha"] != env["HEAD_SHA"]:
+            return None
+        state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+        if not state or state["outcome"] not in contracts.CARRYABLE:
+            return None
+        files = gh.api("repos/{}/pulls/{}/files?per_page=100".format(repo, number), paginate=True)
+        modes = contracts.tree_modes(gh.api("repos/{}/git/trees/{}?recursive=1".format(repo, env["HEAD_SHA"])), files)
+    except (github.GitHubError, KeyError, TypeError):
+        return None
+    patches = contracts.patches_fingerprint(files, pr.get("changed_files", ""), modes) if modes is not None else None
+    fingerprint = contracts.fingerprint(pr)
+    if (patches is None or state["patches"] != patches or state["fingerprint"] != fingerprint
+            or state["config"] != contracts.config_fingerprint(env)):
+        return None
+    return {"fingerprint": fingerprint, "patches": patches, "base": pr["base"]["sha"],
+            "outcome": state["outcome"], "reviewed": state["reviewed"]}
 
 
 def pr_fingerprint(gh, env):
@@ -142,10 +209,16 @@ def main():
     except Invalid as name:
         print("::error title=Pre-check::Invalid setting: {}".format(name))
         return 1
-    verdict, reason = decide(github, env)
+    outputs = {}
+    verdict, reason = decide(github, env, outputs=outputs)
     print("::notice title=Pre-check::" + reason)
+    # A carried result is checked later against the very reading it was
+    # decided on.
+    fingerprint = outputs.get("fingerprint") or pr_fingerprint(github, env)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-        fh.write("verdict={}\nreason={}\nfingerprint={}\n".format(verdict, reason, pr_fingerprint(github, env)))
+        fh.write("verdict={}\nreason={}\nfingerprint={}\nconfig={}\npatches={}\nbase={}\n".format(
+            verdict, reason, fingerprint, contracts.config_fingerprint(env), outputs.get("patches", ""),
+            outputs.get("base", "")))
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
             fh.write("Pre-check: {}\n".format(reason))

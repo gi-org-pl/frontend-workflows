@@ -10,7 +10,7 @@
 # The exit status is the contract of the required check:
 # `contracts.py passes OUTCOME` - 0 only for clean, advisory and queued.
 #
-# Usage: report.sh publish | start | notchecked | queue | report | error
+# Usage: report.sh publish | start | notchecked | queue | report | error | recheck | carry
 #   publish     the review job: dispatches to one of the modes below
 #   start       create the labels if missing and take them off before a review
 #   notchecked  outcome "skipped" (SKIP_REASON): labels off, the comment says
@@ -28,13 +28,20 @@
 #               they are now (see human_gate). A pre-check run of the head
 #               that is still going is waited for first (CALLER_REF names the
 #               caller workflow); still going, or no stored outcome: fails.
+#   carry       the gate found the patch set, the description and the review
+#               settings byte-identical to those of the stored result
+#               (gate.py carry_over): no new review; the stored outcome is
+#               carried over to this head, checked again against the pull
+#               request as it is now, and the Pre-check comment says so.
 #
 # Environment: REPO, PR_NUMBER, HEAD_SHA, BASE_SHA, GH_TOKEN, RUN_URL, MODEL,
 # WORKFLOW_SHA, RESULT_FILE, SCOPE_FILE, COVERAGE, USAGE_JSON, TOOLS_USED,
 # REASON, SKIP_REASON, MERGE_HEAD_REF, MERGE_HEAD_SHA, MERGE_BASE_REF,
 # CHECK_RUN_ID, FINGERPRINT (the gate's,
 # see contracts.fingerprint), EVENT_TIME (updated_at of the pull request in
-# the event that started the run).
+# the event that started the run), CONFIG (the gate's fingerprint of the
+# review settings, contracts.config_fingerprint), CARRY_PATCHES and
+# CARRY_BASE (for carry: the patch set and the base the gate compared).
 set -euo pipefail
 
 : "${REPO:?}"
@@ -46,6 +53,7 @@ MARKER="<!-- gi-pre-check -->"
 STATE="gi-pre-check-state"
 [[ "${EVENT_TIME:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || EVENT_TIME=""
 [[ "${FINGERPRINT:-}" =~ ^[0-9a-f]{64}$ ]] || FINGERPRINT=""
+[[ "${CONFIG:-}" =~ ^[0-9a-f]{64}$ ]] || CONFIG=""
 
 finish() { # outcome: exit with the status the contract gives it
   if python3 "$CONTRACTS" passes "$1"; then exit 0; fi
@@ -118,11 +126,16 @@ human_passes() { # after human_gate: the annotation, and whether "human" passes
   echo "Needs a person's review; the check passes: $( [ "$APPROVAL_GATE" = approved ] && echo "a person approved this commit" || echo "the base branch requires an approval of the current head")."
 }
 
-# The stored state of the Pre-check comment: "head outcome fingerprint base", or
-# nothing for a comment without one (a comment of an older version).
+# The stored state of the Pre-check comment, from its second line, which only
+# the workflow writes: "head outcome fingerprint base merge_base patches
+# config reviewed" ("none" for a field an older version did not write; see
+# contracts.parse_state), or nothing for a comment without one.
 stored_state() {
-  gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | match(\"$STATE event_time=[0-9TZ:-]{20} fingerprint=([0-9a-f]{64}|none) head=([0-9a-f]{40}) base=([0-9a-f]{40}|none) outcome=([a-z]+)\").captures | \"\\(.[1].string) \\(.[3].string) \\(.[0].string) \\(.[2].string)\"" | sed -n 1p
+  local line
+  line=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | split(\"\\n\")[1] // \"\"" | sed -n 1p) || return 1
+  # Without the carriage returns a Python on Windows prints.
+  python3 "$CONTRACTS" state "$line" | tr -d '\r'
 }
 
 # The event time recorded in the Pre-check comment ("" when there is none).
@@ -147,20 +160,55 @@ superseded() {
   leave 1
 }
 
+# 0 while the pull request's diff is still the one this run reviewed (or
+# carries over), given the pull request's current base commit and file
+# count: the base has not moved from BASE_SHA; or it has, but the merge base
+# of the head is still MERGE_BASE, so the diff from it to the head - what the
+# pull request shows - is the same; or the patch set is byte-identical to
+# PATCHES (contracts.patches_fingerprint, with the modes of the head tree;
+# a changed-file count that is not a number never matches). A base branch
+# that moves on with other merges therefore costs no review. A base accepted
+# once is not asked about again.
+diff_current() { # current base SHA, changed file count
+  local base="$1" changed="$2" merge_base files tree
+  if [ -z "${BASE_SHA:-}" ] || [ "$base" = "$BASE_SHA" ] || [ "$base" = "${ACCEPTED_BASE:-}" ]; then
+    return 0
+  fi
+  if [ -n "${MERGE_BASE:-}" ] \
+    && merge_base=$(gh api "repos/$REPO/compare/$base...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha) \
+    && [ "$merge_base" = "$MERGE_BASE" ]; then
+    echo "The base branch moved to ${base:0:7}; the merge base ${MERGE_BASE:0:7} is unchanged, so the diff is the one reviewed."
+    ACCEPTED_BASE=$base
+    return 0
+  fi
+  files=$(mktemp)
+  tree=$(mktemp)
+  if [ -n "${PATCHES:-}" ] \
+    && gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" > "$files" \
+    && gh api "repos/$REPO/git/trees/$HEAD_SHA?recursive=1" > "$tree" \
+    && [ "$(python3 "$CONTRACTS" patches "$files" "$changed" "$tree")" = "$PATCHES" ]; then
+    echo "The base branch moved to ${base:0:7} and the merge base with it, but the patches are byte-identical to the ones reviewed."
+    ACCEPTED_BASE=$base
+    return 0
+  fi
+  return 1
+}
+
 # The freshness guard, called right before every write: the run publishes
-# only while the pull request is still at the head (and base) it reviewed,
+# only while the pull request is still at the head (and diff) it reviewed,
 # with the fingerprint it reviewed, and while the Pre-check comment does not
 # answer a newer event. A moved head ends quietly (the newer run publishes);
-# a moved base returns 1; a newer event ends the run as superseded. If the
+# a moved base that changed the diff (diff_current) returns 1; a newer event
+# ends the run as superseded. If the
 # pull request cannot be read, nothing more is published and the run fails.
 guard() {
-  local pr current base draft recorded
+  local pr current base draft changed recorded
   pr=$(mktemp)
   if ! gh api "repos/$REPO/pulls/$PR_NUMBER" > "$pr"; then
     echo "::error title=Pre-check::Could not read the pull request; nothing more is published."
     leave 1
   fi
-  read -r current base draft < <(jq -r '"\(.head.sha) \(.base.sha) \(.draft)"' "$pr")
+  read -r current base draft changed < <(jq -r '"\(.head.sha) \(.base.sha) \(.draft) \(.changed_files // "")"' "$pr")
   if [ "$current" != "$HEAD_SHA" ]; then
     echo "The pull request moved on from ${HEAD_SHA:0:7} to ${current:0:7}; nothing more is published by this run."
     leave 0
@@ -180,7 +228,7 @@ guard() {
       superseded "the Pre-check comment already answers an event of $recorded, newer than this run's $EVENT_TIME."
     fi
   fi
-  [ -z "${BASE_SHA:-}" ] || [ "$base" = "$BASE_SHA" ] || return 1
+  diff_current "$base" "$changed" || return 1
   if [ -n "$FINGERPRINT" ] && [ "$(python3 "$CONTRACTS" fingerprint "$pr")" != "$FINGERPRINT" ]; then
     superseded "the description or the draft state changed after this run's event."
   fi
@@ -190,7 +238,7 @@ upsert_comment() {
   local file="$1" id stamped
   if [ -n "$EVENT_TIME" ]; then
     stamped=$(mktemp)
-    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} -->"; sed -n '2,$p' "$file"; } > "$stamped"
+    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA} -->"; sed -n '2,$p' "$file"; } > "$stamped"
     file="$stamped"
   fi
   id=$(comment_id) || id=""
@@ -226,6 +274,7 @@ publish)
   case "${VERDICT:-}" in
     queue) exec bash "$0" queue ;;
     review) exec bash "$0" recheck ;;
+    carry) exec bash "$0" carry ;;
     skip | block) SKIP_REASON="${GATE_REASON:-}" exec bash "$0" notchecked ;;
     run) ;;
     *) echo "Unknown verdict."; exit 1 ;;
@@ -355,14 +404,18 @@ recheck)
     echo "::error title=Pre-check::A pre-check of commit ${HEAD_SHA:0:7} is still going; it sets the check."
     exit 1
   fi
-  read -r stored_head stored_outcome stored_fingerprint stored_base < <(stored_state || true) || true
+  read -r stored_head stored_outcome stored_fingerprint stored_base stored_merge_base stored_patches _ < <(stored_state || true) || true
   if [ "${stored_head:-}" != "$HEAD_SHA" ]; then
     echo "::error title=Pre-check::No pre-check result is stored for commit ${HEAD_SHA:0:7}, so a review cannot change the check. It is set by the pre-check of the next push or description edit, or by a re-run of the last one."
     exit 1
   fi
-  # The stored outcome holds only for the base it was reviewed against.
-  if [ "${stored_base:-none}" = none ] || [ "$(jq -r .base.sha "$pr")" != "$stored_base" ]; then
-    echo "::error title=Pre-check::The base branch moved since the stored result (or it names no base); the pre-check of the head against the new base sets the check."
+  # The stored outcome holds only for the diff it was reviewed on: the same
+  # base, the same merge base or the same patches (diff_current).
+  if [ "${stored_merge_base:-none}" != none ]; then MERGE_BASE=$stored_merge_base; fi
+  if [ "${stored_patches:-none}" != none ]; then PATCHES=$stored_patches; fi
+  if [ "${stored_base:-none}" = none ] \
+    || ! BASE_SHA=$stored_base diff_current "$(jq -r .base.sha "$pr")" "$(jq -r '.changed_files // ""' "$pr")"; then
+    echo "::error title=Pre-check::The base branch moved since the stored result and the diff changed with it (or the result names no base); the pre-check of the head against the new base sets the check."
     exit 1
   fi
   if [ "${stored_fingerprint:-}" != none ] && [ "$(python3 "$CONTRACTS" fingerprint "$pr")" != "$stored_fingerprint" ]; then
@@ -377,6 +430,68 @@ recheck)
   fi
   finish "$stored_outcome"
   ;;
+carry)
+  : "${PR_NUMBER:?}" "${HEAD_SHA:?}"
+  # "Re-run failed jobs" re-runs this job with the gate's old verdict; only
+  # "Re-run all jobs" asks the gate again, and a re-run gate always reviews.
+  if [ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]; then
+    echo "::error title=Pre-check::This is a re-run of a carried-over result, which cannot review anything. Use \"Re-run all jobs\" to review the pull request from scratch."
+    exit 1
+  fi
+  BASE_SHA="" PATCHES="" MERGE_BASE=""
+  if [[ "${CARRY_BASE:-}" =~ ^[0-9a-f]{40}$ ]]; then BASE_SHA=$CARRY_BASE; fi
+  if [[ "${CARRY_PATCHES:-}" =~ ^[0-9a-f]{64}$ ]]; then PATCHES=$CARRY_PATCHES; fi
+  if [ -z "$BASE_SHA" ] || [ -z "$PATCHES" ] || [ -z "$CONFIG" ] || [ -z "$FINGERPRINT" ]; then
+    echo "::error title=Pre-check::The gate's reading of the pull request is incomplete, so nothing is carried over. Use \"Re-run all jobs\" to review it."
+    exit 1
+  fi
+  PUBLISHING_RESULT=true
+  # The pull request as it is now: the head, the description and the draft
+  # state the gate read, no newer event answered, and the same diff.
+  if ! guard; then
+    echo "::error title=Pre-check::The base branch moved since the gate and changed the diff, so nothing is carried over. Use \"Re-run all jobs\" to review it."
+    exit 1
+  fi
+  # The stored result as it is now: still the one the gate compared with.
+  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED < <(stored_state || true) || true
+  if [ "${stored_patches:-}" != "$PATCHES" ] || [ "${stored_fingerprint:-}" != "$FINGERPRINT" ] \
+    || [ "${stored_config:-}" != "$CONFIG" ] || ! [[ "${REVIEWED:-}" =~ ^[0-9a-f]{40}$ ]] \
+    || ! python3 "$CONTRACTS" carryable "${stored_outcome:-none}"; then
+    echo "::error title=Pre-check::The stored result changed after the gate read it, so nothing is carried over. Use \"Re-run all jobs\" to review it."
+    exit 1
+  fi
+  outcome=$stored_outcome
+  STORED_OUTCOME=$outcome
+  # The merge base of this head, for the guards of later runs and of review
+  # events; without it they compare the patch set.
+  MERGE_BASE=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha) || MERGE_BASE=""
+  [[ "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] || MERGE_BASE=""
+  out=$(mktemp -d)
+  if ! id=$(comment_id) || [ -z "$id" ] || ! gh api "repos/$REPO/issues/comments/$id" --jq .body > "$out/stored.md"; then
+    echo "::error title=Pre-check::Could not read the Pre-check comment, so nothing is carried over. Use \"Re-run all jobs\" to review it."
+    exit 1
+  fi
+  # Known before the comment is rendered, which says whether "needs a person"
+  # passes here now.
+  if [ "$outcome" = human ]; then human_gate; fi
+  python3 "$HERE/review/render.py" carried "$out/stored.md" "$REVIEWED" "$out"
+  guard || { echo "::error title=Pre-check::The base branch moved during publication; re-run the job."; exit 1; }
+  upsert_comment "$out/comment.md"
+  remove_labels
+  guard || { echo "::error title=Pre-check::The base branch moved during publication; re-run the job."; exit 1; }
+  set_label "$outcome"
+  LABEL_SET=true
+  guard || { remove_labels; exit 1; }
+  echo "Pre-check outcome: $outcome, carried over from ${REVIEWED:0:7}: the changes and the description are byte-identical, so nothing was reviewed again."
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf "Pre-check: **%s**, carried over from \`%s\` without a new review (byte-identical changes and description).\n" "$outcome" "${REVIEWED:0:7}" >> "$GITHUB_STEP_SUMMARY" || true
+  fi
+  if [ "$outcome" = human ]; then
+    human_passes "the carried-over result of commit ${REVIEWED:0:7} needs a person" || exit 1
+  fi
+  python3 "$CONTRACTS" passes "$outcome" || echo "::error title=Pre-check::The pre-check did not pass ($outcome, carried over from ${REVIEWED:0:7}). See the Pre-check comment on the pull request."
+  finish "$outcome"
+  ;;
 report) ;;
 *)
   echo "Unknown mode" >&2
@@ -386,6 +501,12 @@ esac
 
 : "${PR_NUMBER:?}" "${HEAD_SHA:?}" "${RESULT_FILE:?}" "${SCOPE_FILE:?}"
 BASE_SHA=${BASE_SHA:-$(jq -r '.base // ""' "$SCOPE_FILE" 2> /dev/null || echo "")}
+# What the guard compares when the base moves (diff_current), and what a later
+# head is compared with before this result is carried over to it.
+MERGE_BASE=$(jq -r '.merge_base // ""' "$SCOPE_FILE" 2> /dev/null || echo "")
+[[ "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] || MERGE_BASE=""
+PATCHES=$(jq -r '.patches // ""' "$SCOPE_FILE" 2> /dev/null || echo "")
+[[ "$PATCHES" =~ ^[0-9a-f]{64}$ ]] || PATCHES=""
 PUBLISHING_RESULT=true
 out=$(mktemp -d)
 python3 "$HERE/review/evaluate.py" "$RESULT_FILE" "$SCOPE_FILE" "$out/evaluation.json"
@@ -417,8 +538,8 @@ fi
 if ! guard; then
   remove_labels
   STORED_OUTCOME=invalid
-  note_comment "❌ not current · the base branch moved" "The base branch moved while commit \`${HEAD_SHA:0:7}\` was being reviewed, so the result is not published. Re-run the job." || true
-  echo "::error title=Pre-check::The base branch moved during the review; re-run the job."
+  note_comment "❌ not current · the base branch moved and changed the diff" "The base branch moved while commit \`${HEAD_SHA:0:7}\` was being reviewed, and the diff of the pull request changed with it (another merge base and other patches), so the result is not published. Re-run the job." || true
+  echo "::error title=Pre-check::The base branch moved during the review and changed the diff; re-run the job."
   exit 1
 fi
 remove_labels

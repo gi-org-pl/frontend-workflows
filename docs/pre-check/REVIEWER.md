@@ -114,6 +114,9 @@ Check against rules that are **written down**: `repo/AGENTS.md` (the repository'
   - There are screenshots, but no comparison with Figma, or changed views are not covered: **non-blocking**, "Design
     comparison missing" or "Design comparison incomplete", naming the views without one.
   - The change has nothing visible (logic, tests, configuration): no finding.
+  - A line in brackets that says the description has "the section of the screenshots workflow" stands for pictures a
+    workflow took and wrote into the description. Count it as screenshots being there; you cannot tell which views
+    they cover, and they are never compared with Figma.
 - Documentation: when the change alters setup, scripts, environment variables, public component API or a documented
   behaviour, the matching document (`README.md`, `AGENTS.md`, `docs/`, a story) is updated in the same pull request.
 - The pull request description: where the repository's guide asks for decisions, deviations and verification in the

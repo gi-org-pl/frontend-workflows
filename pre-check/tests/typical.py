@@ -46,7 +46,7 @@ RESULT = {
 }
 
 SCOPE = {
-    "head": HEAD, "base": BASE, "fingerprint": "f" * 64, "standards": "4e456132" + "3" * 32, "max_diff_lines": 3000,
+    "head": HEAD, "base": BASE, "merge_base": BASE, "patches": "e" * 64, "fingerprint": "f" * 64, "standards": "4e456132" + "3" * 32, "max_diff_lines": 3000,
     "diff_lines": 722, "file_count": 20, "unlisted": 0, "truncated": False,
     "reviewed": ["src/services/auth/client/authClient.ts", "src/services/auth/client/createMockAuthClient.ts"],
     "not_reviewed": [], "excluded": ["src/services/auth/client/createMockAuthClient.test.ts", "src/hooks/useAuthSession.test.ts"],

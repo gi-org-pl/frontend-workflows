@@ -32,6 +32,9 @@ and accepts the pull request or rejects it with suggestions.
      "changes needed", a run that did not finish and a pull request that was not pre-checked.
 3. **Fixes.** The author fixes the blocking findings and pushes. The pre-check runs again and updates the same
    Pre-check comment. A finding the author thinks is wrong is answered with the reason; the person reviewing decides.
+   A push that changes nothing the pull request shows - a merge of the base branch or a rebase that leaves every patch
+   and the description byte-identical - is not reviewed again: the result is carried over to the new head (see
+   [Carry-over](#carry-over-to-a-byte-identical-head)).
 4. **QA.** The functionality is tested by hand, guided by the "For QA" part of the summary.
 5. **Decision.** A person reads the pull request description and the Pre-check summary, and accepts the pull request or
    rejects it with suggestions. Reading the code is the person's choice, not a duty.
@@ -329,10 +332,43 @@ cannot be read, or the entry is not in it, the check fails. The merged result - 
 base - is not reviewed; that is what the merge queue's other checks are for.
 
 If the gate fails, the review job fails. A run whose commit is no longer the head of the pull request publishes
-nothing; a run whose base moved during the review fails with "not current". A run overtaken by a newer event on the
-same head - a new description, a switch to or from draft - is superseded: it publishes nothing and fails, so the
-published result is always that of the newest event, and a stale run can never leave a green check. Should GitHub list
-a superseded run's failure as the latest check of the head, re-run the newest run.
+nothing. A base branch that moves on during the review - on a busy `main`, other pull requests merge every few minutes -
+does not stop it, as long as the diff of the pull request is the one reviewed: the run publishes when the merge base of
+the head is unchanged (the diff from the merge base to the head is what the pull request shows, so it is the same), or
+when the merge base moved but the patch of every file is byte-identical. Only a moved base that changed the diff fails
+the run with "not current · the base branch moved and changed the diff"; GitHub starts no run for a moved base, so
+re-run the job. A run overtaken by a newer event on the same head - a new description, a switch to or from draft - is
+superseded: it publishes nothing and fails, so the published result is always that of the newest event, and a stale run
+can never leave a green check. Should GitHub list a superseded run's failure as the latest check of the head, re-run the
+newest run.
+
+**The screenshots section is not part of the description for these checks.** The [screenshots
+workflow](../screenshots/SCREENSHOTS.md) writes its pictures into the description between
+`<!-- screenshots:start -->` and `<!-- screenshots:end -->`, with the workflow token. An edit made with that token
+starts no workflow, so before this rule it superseded a pre-check that was running and nothing reviewed the pull
+request again: the check stayed red until someone re-ran it. The fingerprint of the description therefore leaves that
+section out (`description()` in [`contracts.py`](../../pre-check/contracts.py), with the trailing white space the
+workflow adds around it): writing or replacing it neither supersedes a running review nor makes a stored result stale,
+and it does not stop a carry-over.
+
+- **Only the workflow's own section is left out.** It counts as the section only when the description has exactly one
+  start marker and one end marker, in that order, and the start is followed by what `screenshots/section.mjs` writes:
+  the `## Screenshots` heading and the links to the commit and to the run of the screenshots workflow in the pull
+  request's own repository. Anything else - several, nested or unterminated markers, the end before the start, or an
+  author's text between the markers - is not the section, and the whole description counts. So an author cannot hide
+  part of the description from the fingerprint by wrapping it in the markers.
+- **The reviewer reads what the fingerprint covers.** In place of the section the reviewer gets a fixed line saying
+  that the description has the screenshots workflow's pictures; it never reads the section's text, which could change
+  without a new review. It cannot see pictures in any case, so it learns only that screenshots are there, not which
+  views they cover.
+- **The price:** a review whose context was collected before the first pictures arrived judged the description
+  without them (a visible change may then get "Design comparison missing"), and the result stands until the next push,
+  a description edit outside the section or a re-run.
+
+That was chosen over the alternatives because it needs nothing from callers: starting
+a new pre-check from the screenshots workflow would need a token other than the workflow token (a GitHub App or a
+personal token) or `actions: write` to re-run a run, a new secret or permission in every caller, and waiting for the
+screenshots in the pre-check would tie the two workflows together.
 
 ## Limits and cost
 
@@ -352,9 +388,11 @@ on that subscription. The workflow keeps one review small:
 A burst of events on one pull request is debounced: an edit waits 30 seconds, and a newer event cancels the waiting
 gate and a review that is still running. Publication is serialised per pull request across runs, though GitHub does
 not keep it in event order. So every write is preceded by a check that the pull request is still at the reviewed head
-and base, with the reviewed description and draft state (a fingerprint taken by the gate and again by the collector),
-and that the Pre-check comment - whose hidden second line records the event time it answers - does not answer a newer
-event. The number of turns, the duration,
+and diff (the same base, or the same merge base, or byte-identical patches), with the reviewed description and draft
+state (a fingerprint taken by the gate and again by the collector), and that the Pre-check comment - whose hidden
+second line records the event time it answers - does not answer a newer event. A push that changes nothing the pull
+request shows costs no review at all ([carry-over](#carry-over-to-a-byte-identical-head)). The number of turns, the
+duration,
 the tokens, the permission denials, the API-price estimate (on a subscription not money spent), whether the diff was
 read in full, and the tools the reviewer had are in the summary of each run.
 
@@ -421,14 +459,61 @@ With `pull_request_review` (submitted, dismissed, edited) among the caller's eve
   workflow as `github-actions[bot]`, names the head and base commits, the outcome and the fingerprint of the
   description and draft state. Nothing from the review body is read.
 - It passes only when the event is for the current head of the pull request, the stored result is for that head and
-  the base, the description and the draft state are unchanged since. A stored "needs a person" passes as described
-  above, now with the approvals as they are; a stored outcome otherwise keeps its result ("changes needed" stays red).
+  its diff (the same base, the same merge base or byte-identical patches, as for publishing), and the description
+  outside the screenshots section and the draft state are unchanged since. A stored "needs a person" passes as
+  described above, now with the approvals as they are; a stored outcome otherwise keeps its result ("changes needed"
+  stays red).
 - A pre-check run of the head that is still going (a push, an edit, a re-run) is waited for first, before any stored
   result is trusted; if it is still going at the end of the wait, or the runs cannot be read, the run fails. With no
   stored result for the head - the comment comes from an older version - the run fails and the next pre-check sets
   the check. An event of an older head never passes, so it cannot make any head green.
 - It writes nothing to the pull request, and review events have their own concurrency groups: they never cancel the
   gate of a push or replace a publisher that waits, and a newer review event cancels an older one.
+
+## Carry-over to a byte-identical head
+
+After a pull request merges its base branch in, or is rebased, its head is a new commit, but often nothing the pull
+request shows has changed: every patch and the description are the same. Such a head is not reviewed again; the
+result of the earlier head is carried over, deterministically and without the model:
+
+- **What has to be identical.** The gate (`carry_over()` in [`gate.py`](../../pre-check/gate.py)) compares, byte for
+  byte, three fingerprints with the ones the Pre-check comment stores for the last result:
+  - the **patch set**: every file record of the pull request (`pulls/N/files`, the diff from the merge base to the
+    head) - its name, its previous name, its status and its patch, sorted by name; for a file without a patch (binary,
+    too large) its blob SHA instead, so a changed binary still counts as a change; and the mode of each path at the
+    head (from the head's tree), so an executable bit or a symbolic link that no patch shows counts too. Hunk headers
+    are part of the patch, so the same change at other line numbers is reviewed again,
+  - the **description** outside the screenshots section, and the draft state (the same fingerprint the publisher
+    checks),
+  - the **review settings**: the commit of this workflow (so a new version reviews again), the model, `standards_ref`,
+    `max_diff_lines`, `exclude_paths` and `doc_repos`.
+- **When it is not carried over** - a normal review runs: any difference, a stored outcome that decided nothing
+  ("not finished", "not pre-checked"), a stored result of a version without these fingerprints, a pull request with
+  more files than GitHub lists (or a file count that is not a number), a head tree too large to list, a head that is
+  no longer the event's, and any API failure. **"Re-run all jobs"** always reviews from scratch - the gate of a re-run
+  never carries over - and is the way to have a carried-over head reviewed anyway. "Re-run failed jobs" of a run that
+  carried a result over re-runs only the review job with the gate's old answer; that job then fails and says to use
+  "Re-run all jobs".
+- **What it does.** The gate answers `carry`; the analyse job does not run and no secret is used. The review job
+  (`report.sh carry`) checks the pull request again as for publishing (head, description, draft state, diff, newer
+  events) and that the stored result is still the one the gate compared; then it updates the Pre-check comment - the
+  findings, decisions, links and inline comments stay as they were, all of the reviewed commit, with a line under the
+  heading: "Carried over to `<head>` without a new review: … byte-identical to those of `<reviewed>`" - stores the new
+  head (and the commit the result was reviewed on) in the hidden state line, sets the label again and ends the check
+  exactly as the stored outcome: "changes needed" stays red, "clean" and "advisory" pass, and "needs a person" passes
+  only with an approval of the **new** head or a ruleset that requires one, as above.
+- **What is not read again.** Everything the reviewer read besides the diff and the description: linked issues and
+  documents, the repository's guide on the base branch, and the files of the checkout, which the reviewer may read
+  beyond the diff - at the **old** head. After a rebase or a merge of the base branch the rest of the tree differs
+  even when every patch is identical, so code the change calls into may have changed underneath it without a new
+  review. A carried-over result is as current as all of that was when it was reviewed; a push that changes the diff, a
+  description edit or "Re-run all jobs" reads it again.
+- **A new base branch with the same diff is carried over too.** Retargeting the pull request (an `edited` event with a
+  new base) whose patch set stays byte-identical keeps the result, although the guide on the new base may differ; the
+  approval rules are always read from the current base when the check is decided.
+
+The hidden state line carries the fingerprints since this version; a Pre-check comment written by an older version has
+none, so the first run after a caller adopts this version reviews in full.
 
 ## Approval
 
@@ -496,8 +581,12 @@ Three kinds of actors matter:
   Nothing the reviewer wrote reaches a workflow command or the log; the execution log is not uploaded, and only
   numbers, a fixed word, tool names and the redacted result (as a one-day artifact for the review job) leave the job.
 - **Fresh and ordered publication.** One publisher per pull request at a time; before every write a check of the head,
-  the base, the fingerprint of the description and draft state, and the event time the Pre-check comment answers. A
-  superseded run publishes nothing and fails.
+  the diff (the base, else the merge base, else the patch set), the fingerprint of the description and draft state,
+  and the event time the Pre-check comment answers. A superseded run publishes nothing and fails.
+- **A carry-over trusts only the workflow's own state.** The fingerprints come from the second line of the comment
+  written as `github-actions[bot]` - the same source review events already trust - and must match the pull request as
+  the gate and again the publisher read it. Anyone who could edit that line can also edit the caller workflow
+  (actor 1 above); nothing a pull request author writes in the diff or the description can produce a match.
 - **Every action is pinned by a full commit SHA** (`actions/checkout`, `anthropics/claude-code-action`; the latter pins
   its own dependencies and the Claude Code version, 2.1.304; `--tools` and `--restricted` exist since at least
   2.1.285, and the run summary shows the tool set the session really had).
@@ -578,7 +667,7 @@ that hand each other validated data:
   ci.yml                        actionlint, shellcheck, markdownlint and the tests, on every pull request
 pre-check/
   contracts.py                  the outcome states, labels and exit codes, the scope rules; a JSON-schema validator
-  gate.py                       input checks and the decision run / queue / skip / block
+  gate.py                       input checks and the decision run / carry / queue / review / skip / block
   report.sh                     publishing: GitHub I/O only, every decision comes from the components below
   context/
     collect.py                  collects the context from the API, writes scope.json
@@ -604,8 +693,8 @@ The data passed between them, and where it is checked:
 
 | From | To | What | Checked by |
 | --- | --- | --- | --- |
-| `gate.py` | review job | `verdict` (`run`, `queue`, `skip`, `block`) and a fixed-text `reason` | `report.sh publish` refuses any other verdict |
-| `context/collect.py` | `review/` | `scope.json`, passed to the review job as a one-day artifact | `scope.schema.json`, when written and again in `evaluate.py` |
+| `gate.py` | review job | `verdict` (`run`, `carry`, `queue`, `review`, `skip`, `block`), a fixed-text `reason`, and the fingerprints of the description and the review settings; for `carry` also the patch set and the base it compared | `report.sh publish` refuses any other verdict; every fingerprint is checked as hexadecimal |
+| `context/collect.py` | `review/` | `scope.json` (with the merge base and the patch set the diff came from), passed to the review job as a one-day artifact | `scope.schema.json`, when written and again in `evaluate.py` |
 | the reviewer | `review/` | the structured result, redacted (or withheld) by `review/package.py` and passed as the same artifact | the CLI against `review/schema.json`, again in `evaluate.py` |
 | `review/evidence.py` | `evaluate.py` | `coverage` (`full`, `partial`, `none`), tool names, usage numbers | fixed words and numbers only |
 | `review/evaluate.py` | `render.py`, `report.sh` | the evaluation: one of the outcome states, the reasons, counts | `contracts.OUTCOMES` |
