@@ -5,13 +5,13 @@ name: frontend-screenshots
 # a few viewport widths, in Chromium. Usage, inputs and the security model:
 # docs/screenshots/SCREENSHOTS.md.
 #
-# This file only orchestrates; the decisions live in screenshots/, taken from
-# the commit of this workflow file (job.workflow_sha):
-#   capture - on the caller's runner (runs_on): the code of the pull request
-#             in Playwright's Docker image, a read-only token, no secret. Gated
-#             to a run started by hand and to pull requests from a branch of
-#             the caller's repository - never a fork, never Dependabot.
-#   publish - on a GitHub-hosted runner, no code of the caller: commits the
+# This file only orchestrates; the decisions live in screenshots/ and in
+# frontend-ci/ (the same setup and package manager handling as frontend-ci and
+# frontend-e2e), taken from the commit of this workflow file (job.workflow_sha):
+#   capture - the code of the pull request with a read-only token, no secret;
+#             only for a run started by hand or a pull request from a branch
+#             of the caller's repository - never a fork, never Dependabot.
+#   publish - no code of the caller: checks what capture produced, commits the
 #             pictures to the caller's pr-assets branch and writes them into
 #             the pull request description.
 #
@@ -22,9 +22,9 @@ on:
   workflow_call:
     inputs:
       runs_on:
-        description: "Runner label of the capture; it needs Docker (a self-hosted runner, or ubuntu-24.04)"
+        description: "Runner label of the capture; GitHub-hosted by default"
         type: string
-        default: "gi-mini-arm64"
+        default: "ubuntu-24.04"
       label:
         description: "Pull request label that starts a capture on a pull_request event"
         type: string
@@ -45,30 +45,38 @@ on:
         description: "Pull request of the branch to publish to (a run by hand); empty: artifact only"
         type: string
         default: ""
-      install_command:
-        description: "Command that installs the dependencies from the lockfile; split into words, no shell"
+      node_version:
+        description: "Node version for actions/setup-node"
         type: string
-        default: "yarn install --frozen-lockfile"
-      storybook_command:
-        description: "Command that builds the static Storybook"
+        default: "24.x"
+      package_manager:
+        description: "yarn (1 or Berry without Plug'n'Play), npm or pnpm"
         type: string
-        default: "yarn storybook:build"
+        default: "yarn"
+      install_args:
+        description: "Extra arguments of the install command; the default skips install scripts"
+        type: string
+        default: "--ignore-scripts"
+      build_env:
+        description: "Newline-separated NAME=value lines for the builds and the capture; plain text, never a secret"
+        type: string
+        default: ""
+      storybook_script:
+        description: "package.json script that builds the static Storybook"
+        type: string
+        default: "storybook:build"
       storybook_dir:
         description: "Folder of the Storybook build, with its index.json"
         type: string
         default: "storybook-static"
-      app_build_command:
-        description: "Command that builds the app"
+      build_script:
+        description: "package.json script that builds the app"
         type: string
-        default: "yarn build"
+        default: "build"
       app_dir:
         description: "Folder of the app build with its index.html; a path with no file gets index.html"
         type: string
         default: "build/client"
-      build_env:
-        description: "Newline-separated NAME=value lines for the app build; plain text, never a secret"
-        type: string
-        default: ""
       mocks_module:
         description: "Module of the caller whose default export `async (page, shot)` prepares a page, e.g. mocks its API"
         type: string
@@ -81,10 +89,10 @@ on:
         description: "Browser time zone"
         type: string
         default: "UTC"
-      playwright_version:
-        description: "Version of Playwright's image; empty: the @playwright/test version of the lockfile"
-        type: string
-        default: ""
+      workers:
+        description: "Pages captured at a time (1-8)"
+        type: number
+        default: 3
       retention_days:
         description: "Days the pictures are kept as an artifact"
         type: number
@@ -95,11 +103,12 @@ permissions: {}
 jobs:
   capture:
     name: capture
-    # The gate of a self-hosted runner. A run by hand needs write access to the
-    # repository. A pull request runs only from a branch of the caller's own
-    # repository - never from a fork, also not when someone labels a fork's
-    # pull request - and not from Dependabot, whose updates bring third-party
-    # code; only the label starts it, or a push while the label is on.
+    # A run by hand needs write access to the repository. A pull request runs
+    # only from a branch of the caller's own repository - a fork's run gets no
+    # token that could publish, also not when someone labels it - and not
+    # from Dependabot; only the label starts it, or a push while it is on.
+    # This is not a defence against a fork, which runs its own copy of the
+    # caller's workflows: see docs/screenshots/SCREENSHOTS.md, "Security".
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
@@ -118,41 +127,34 @@ jobs:
       taken_on: ${{ steps.request.outputs.taken_on }}
       shots: ${{ steps.plan.outputs.shots }}
     env:
-      TOOLS: .frontend-workflows-tools/screenshots
+      TOOLS: .frontend-workflows-tools
       SCREENSHOTS_DIR: screenshots-out
       STORYBOOK_DIR: ${{ inputs.storybook_dir }}
       APP_DIR: ${{ inputs.app_dir }}
+      # Husky would install git hooks from a `prepare` script.
+      HUSKY: "0"
     steps:
-      # clean: true removes whatever an earlier job left on the runner.
       - name: Check out the commit to capture
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-          clean: true
 
       # Inside the workspace, so that the capture resolves the caller's
       # @playwright/test from its node_modules.
-      - name: Check out the screenshots tools at the commit of this workflow
+      - name: Check out the tools at the commit of this workflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
-          sparse-checkout: screenshots
+          sparse-checkout: |
+            frontend-ci
+            screenshots
           persist-credentials: false
           path: .frontend-workflows-tools
 
-      - name: Pull Playwright's image
-        timeout-minutes: 10
-        env:
-          PLAYWRIGHT_VERSION: ${{ inputs.playwright_version }}
-        run: |
-          image=$("$TOOLS/screenshots.sh" image)
-          docker pull --quiet "$image"
-          echo "PLAYWRIGHT_IMAGE=$image" >> "$GITHUB_ENV"
-
-      # The token goes into this step's container alone, not into the install
-      # or the builds.
+      # Before anything of the pull request is installed or run, and the only
+      # step with the token: the runner's own Node, no dependency.
       - name: Read what to capture
         id: request
         env:
@@ -164,43 +166,66 @@ jobs:
           ROUTES: ${{ inputs.routes }}
           VIEWPORTS: ${{ inputs.viewports }}
           TAKEN_ON: ${{ github.event.pull_request.head.sha || github.sha }}
-          PASS_ENV: >-
-            GH_TOKEN GITHUB_API_URL GITHUB_REPOSITORY EVENT_NAME REF_NAME PR STORIES ROUTES VIEWPORTS SCREENSHOTS_DIR
         run: |
-          "$TOOLS/screenshots.sh" exec node "$TOOLS/cli.mjs" request >> "$GITHUB_OUTPUT"
-          echo "pr=$PR" >> "$GITHUB_OUTPUT"
-          echo "taken_on=$TAKEN_ON" >> "$GITHUB_OUTPUT"
+          {
+            node "$TOOLS/screenshots/cli.mjs" request
+            echo "pr=$PR"
+            echo "taken_on=$TAKEN_ON"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
+      - name: Set up Node and the dependencies
         if: steps.request.outputs.storybook == 'true' || steps.request.outputs.app == 'true'
         timeout-minutes: 10
-        env:
-          COMMAND: ${{ inputs.install_command }}
-        run: '"$TOOLS/screenshots.sh" command "$COMMAND"'
+        uses: ./.frontend-workflows-tools/frontend-ci/setup
+        with:
+          node-version: ${{ inputs.node_version }}
+          package-manager: ${{ inputs.package_manager }}
+          working-directory: "."
+          install-args: ${{ inputs.install_args }}
+          env-vars: ${{ inputs.build_env }}
 
       - name: Build Storybook
         if: steps.request.outputs.storybook == 'true'
         timeout-minutes: 15
         env:
-          COMMAND: ${{ inputs.storybook_command }}
+          SCRIPT: ${{ inputs.storybook_script }}
           STORYBOOK_DISABLE_TELEMETRY: "1"
-          PASS_ENV: STORYBOOK_DISABLE_TELEMETRY
-        run: '"$TOOLS/screenshots.sh" command "$COMMAND"'
+        run: '"$FRONTEND_CI" run "$SCRIPT"'
 
       - name: Build the app
         if: steps.request.outputs.app == 'true'
         timeout-minutes: 15
         env:
-          COMMAND: ${{ inputs.app_build_command }}
-          BUILD_ENV: ${{ inputs.build_env }}
-        run: '"$TOOLS/screenshots.sh" command "$COMMAND" env'
+          SCRIPT: ${{ inputs.build_script }}
+        run: '"$FRONTEND_CI" run "$SCRIPT"'
 
       - name: List the pictures
         id: plan
         env:
           TAKEN_ON: ${{ steps.request.outputs.taken_on }}
-          PASS_ENV: TAKEN_ON SCREENSHOTS_DIR STORYBOOK_DIR
-        run: '"$TOOLS/screenshots.sh" exec node "$TOOLS/cli.mjs" plan >> "$GITHUB_OUTPUT"'
+        run: node "$TOOLS/screenshots/cli.mjs" plan >> "$GITHUB_OUTPUT"
+
+      - name: Read the Playwright version
+        id: playwright
+        if: steps.plan.outputs.shots != '0'
+        run: '"$FRONTEND_CI" playwright >> "$GITHUB_OUTPUT"'
+
+      - name: Restore the Playwright browser
+        id: browsers-cache
+        if: steps.plan.outputs.shots != '0'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-true-chromium
+
+      - name: Install the Playwright browser
+        if: steps.plan.outputs.shots != '0'
+        timeout-minutes: 10
+        env:
+          BROWSERS: chromium
+          ONLY_SHELL: "true"
+          CACHE_HIT: ${{ steps.browsers-cache.outputs.cache-hit }}
+        run: '"$FRONTEND_CI" browsers'
 
       - name: Take the pictures
         if: steps.plan.outputs.shots != '0'
@@ -209,12 +234,11 @@ jobs:
           MOCKS_MODULE: ${{ inputs.mocks_module }}
           LOCALE: ${{ inputs.locale }}
           TIMEZONE: ${{ inputs.timezone }}
-          PASS_ENV: SCREENSHOTS_DIR STORYBOOK_DIR APP_DIR MOCKS_MODULE LOCALE TIMEZONE
-        run: '"$TOOLS/screenshots.sh" exec npx --no playwright test -c "$TOOLS/playwright.config.mjs"'
+          WORKERS: ${{ inputs.workers }}
+        run: npx --no -- playwright test -c "$TOOLS/screenshots/playwright.config.mjs"
 
-      # The list goes along also when it is empty: the pull request is then
-      # told that there was nothing to capture.
       - name: Upload the pictures
+        if: steps.plan.outputs.shots != '0'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: screenshots
@@ -233,26 +257,23 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Clean the workspace
-        if: always()
-        run: git clean -ffdxq && git reset -q --hard
-
   publish:
     name: publish
     needs: capture
-    if: needs.capture.outputs.pr != ''
+    # Nothing to publish when nothing was captured.
+    if: needs.capture.outputs.pr != '' && needs.capture.outputs.shots != '0'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write # the commit on pr-assets
       pull-requests: write # the description
     env:
-      TOOLS: .frontend-workflows-tools/screenshots
+      TOOLS: .frontend-workflows-tools
       SCREENSHOTS_DIR: screenshots-out
       PR: ${{ needs.capture.outputs.pr }}
       TAKEN_ON: ${{ needs.capture.outputs.taken_on }}
     steps:
-      - name: Check out the screenshots tools at the commit of this workflow
+      - name: Check out the tools at the commit of this workflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -267,16 +288,17 @@ jobs:
           name: screenshots
           path: screenshots-out
 
-      # plan.json was written by a job that ran the pull request's code: the
-      # script checks it, and only the files it names are copied.
+      # plan.json and the pictures come from a job that ran the pull request's
+      # code: the script checks them (the commit, real PNG files, at most 4 MB
+      # each and 60 MB in all) and only the files it names are copied.
       - name: Commit the pictures to pr-assets
         id: assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$PR" =~ ^[1-9][0-9]*$ && "$TAKEN_ON" =~ ^[0-9a-f]{40}$ ]] || { echo "Bad output of the capture job."; exit 1; }
-          mapfile -t files < <(node "$TOOLS/cli.mjs" files)
-          (( ${#files[@]} )) || exit 0
+          mapfile -t files < <(node "$TOOLS/screenshots/cli.mjs" files)
+          (( ${#files[@]} )) || { echo "No pictures."; exit 1; }
           dir="pr-$PR/${TAKEN_ON::7}"
           work="$RUNNER_TEMP/pr-assets"
           gh auth setup-git
@@ -313,5 +335,5 @@ jobs:
           BODY_FILE: ${{ runner.temp }}/body.md
         run: |
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' > "$BODY_FILE"
-          node "$TOOLS/cli.mjs" section
+          node "$TOOLS/screenshots/cli.mjs" section
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -F "body=@$BODY_FILE" --silent

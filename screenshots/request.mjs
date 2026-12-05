@@ -28,7 +28,9 @@ const STORY_ID =
 // A path of the app and its query, never another host: no scheme, no `//`.
 const ROUTE = /^\/(?!\/)[\w\-.~/%?=&+]*$/;
 
-const BLOCK = /^```screenshots[ \t]*\r?\n([\s\S]*?)^```/m;
+// The opening line of any fenced code block (CommonMark: up to three spaces of
+// indent, three or more backticks or tildes).
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const BLOCK_KEYS = new Set(["stories", "routes", "viewports"]);
 
 /** Splits a list written with commas, new lines or both, and drops repeats. */
@@ -105,20 +107,62 @@ export const parseRoutes = (/** @type {string} */ text) =>
   });
 
 /**
- * Reads the fenced `screenshots` block of a pull request description: one
+ * The lines of the first `screenshots` block of a description: opened by
+ * ```` ```screenshots ```` at the very start of a line, outside any other
+ * fenced block - an example of the block inside another one is not read.
+ *
+ * @returns {string[] | null}
+ */
+export const findRequestBlock = (/** @type {string} */ body) => {
+  const lines = body.split(/\r?\n/);
+  /** @type {string | null} */
+  let openFence = null;
+
+  for (const [index, line] of lines.entries()) {
+    const fence = FENCE.exec(line);
+
+    if (openFence !== null) {
+      const isClosing =
+        fence !== null &&
+        fence[1][0] === openFence[0] &&
+        fence[1].length >= openFence.length &&
+        fence[2].trim() === "";
+
+      if (isClosing) openFence = null;
+      continue;
+    }
+
+    if (fence === null) continue;
+
+    if (/^```screenshots[ \t]*$/.test(line)) {
+      const end = lines.findIndex(
+        (other, position) => position > index && /^```[ \t]*$/.test(other),
+      );
+
+      return end < 0 ? null : lines.slice(index + 1, end);
+    }
+
+    openFence = fence[1];
+  }
+
+  return null;
+};
+
+/**
+ * Reads the `screenshots` block of a pull request description: one
  * `key: value` line per list, a key may repeat, `#` starts a comment line.
  *
  * @returns {{ stories?: string, routes?: string, viewports?: string } | null}
  */
 export const parseRequestBlock = (/** @type {string} */ body) => {
-  const match = BLOCK.exec(body);
+  const lines = findRequestBlock(body);
 
-  if (!match) return null;
+  if (!lines) return null;
 
   /** @type {Record<string, string>} */
   const block = {};
 
-  for (const line of match[1].split(/\r?\n/)) {
+  for (const line of lines) {
     const text = line.trim();
 
     if (text === "" || text.startsWith("#")) continue;
@@ -176,9 +220,26 @@ export const isStorySource = (/** @type {string} */ file) =>
   !/\.(test|spec)\.[cm]?[jt]sx?$/.test(file) &&
   /\.(mdx|[cm]?[jt]sx?|css)$/.test(file);
 
+export const getDirectory = (/** @type {string} */ file) =>
+  file.slice(0, file.lastIndexOf("/") + 1);
+
+const STORY_FILE = /\.(stories\.[cm]?[jt]sx?|mdx)$/;
+
 /**
- * Whether a Storybook build is needed: for the stories that were named, or to
- * find the stories of the changed source files.
+ * Whether a Storybook build is needed: for the stories that were named, or
+ * when a folder with a changed source file holds a story or docs file. A
+ * change with no story near it skips the build.
+ *
+ * @param {ScreenshotRequest} request
+ * @param {(directory: string) => string[]} listDirectory the file names in a
+ *   folder of the repository ("" is its root); empty when it does not exist
  */
-export const needsStorybook = (/** @type {ScreenshotRequest} */ request) =>
-  request.stories.length > 0 || (request.changedFiles ?? []).some(isStorySource);
+export const needsStorybook = (request, listDirectory) =>
+  request.stories.length > 0 ||
+  [
+    ...new Set(
+      (request.changedFiles ?? []).filter(isStorySource).map(getDirectory),
+    ),
+  ].some((directory) =>
+    listDirectory(directory).some((name) => STORY_FILE.test(name)),
+  );

@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+import { checkPictures } from "./pictures.mjs";
 import { createPlan, validatePlan } from "./plan.mjs";
 import { createRequest, needsStorybook } from "./request.mjs";
 import { createSection, replaceSection } from "./section.mjs";
@@ -11,7 +12,8 @@ import { createSection, replaceSection } from "./section.mjs";
 //   node cli.mjs request   what to capture, from the inputs or the pull request
 //   node cli.mjs plan      the list of pictures, once Storybook is built
 //   node cli.mjs section   the section of the description, into BODY_FILE
-//   node cli.mjs files     the file names of the pictures of plan.json
+//   node cli.mjs files     checks plan.json and its pictures (TAKEN_ON) and prints
+//                          their file names
 //
 // `request` and `plan` print `name=value` lines for $GITHUB_OUTPUT. The
 // files are kept in SCREENSHOTS_DIR; Storybook's build is in STORYBOOK_DIR.
@@ -88,18 +90,26 @@ const request = async () => {
     changedFiles: pullRequest?.changedFiles ?? [],
   });
 
+  const storybook = needsStorybook(screenshotRequest, (directory) => {
+    try {
+      return readdirSync(directory || ".");
+    } catch {
+      return [];
+    }
+  });
+
   mkdirSync(outDir, { recursive: true });
   writeFileSync(
     path.join(outDir, "request.json"),
-    JSON.stringify(screenshotRequest, null, 2),
+    JSON.stringify({ ...screenshotRequest, storybook }, null, 2),
   );
-  console.log(`storybook=${needsStorybook(screenshotRequest)}`);
+  console.log(`storybook=${storybook}`);
   console.log(`app=${screenshotRequest.routes.length > 0}`);
 };
 
 const plan = () => {
   const screenshotRequest = readJson(path.join(outDir, "request.json"));
-  const index = needsStorybook(screenshotRequest)
+  const index = screenshotRequest.storybook
     ? readJson(path.resolve(env("STORYBOOK_DIR"), "index.json"))
     : null;
   const screenshotPlan = createPlan(screenshotRequest, env("TAKEN_ON"), index);
@@ -113,6 +123,11 @@ const plan = () => {
 
 const section = () => {
   const screenshotPlan = validatePlan(readJson(path.join(outDir, "plan.json")));
+
+  if (screenshotPlan.takenOn !== env("TAKEN_ON")) {
+    throw new Error("plan.json is not of the commit the capture reported.");
+  }
+
   const bodyFile = env("BODY_FILE");
   const text = createSection(screenshotPlan, {
     repositoryUrl: `${env("GITHUB_SERVER_URL")}/${env("GITHUB_REPOSITORY")}`,
@@ -126,9 +141,13 @@ const section = () => {
 // The file names of a checked plan, one per line: the publishing job copies
 // these and nothing else the artifact may hold.
 const files = () => {
-  const screenshotPlan = validatePlan(readJson(path.join(outDir, "plan.json")));
+  const names = checkPictures(
+    readJson(path.join(outDir, "plan.json")),
+    path.join(outDir, "shots"),
+    env("TAKEN_ON"),
+  );
 
-  for (const shot of screenshotPlan.shots) console.log(shot.fileName);
+  for (const name of names) console.log(name);
 };
 
 /** @type {Record<string, () => unknown>} */

@@ -10,7 +10,7 @@ documentation in `docs/`.
 | [`frontend-pre-check.yml`](../.github/workflows/frontend-pre-check.yml) | The AI pre-check of a front-end pull request: an isolated reviewer, a deterministic coverage policy, one Pre-check comment and the check `frontend-pre-check / review` | [Process](pre-check/PROCESS.md), [reviewer instructions](pre-check/REVIEWER.md) |
 | [`frontend-ci.yml`](../.github/workflows/frontend-ci.yml) | Lint, typecheck, unit tests with a coverage comment, the build and the Storybook build, each a job of its own; no deployment | [frontend-ci and frontend-e2e](ci/CI.md) |
 | [`frontend-e2e.yml`](../.github/workflows/frontend-e2e.yml) | The Playwright suite with cached browsers, optional shards and the report of a failed run; no deployment | [frontend-ci and frontend-e2e](ci/CI.md) |
-| [`frontend-screenshots.yml`](../.github/workflows/frontend-screenshots.yml) | Screenshots of Storybook stories and app routes for a pull request, on a runner of the caller's choice; published to `pr-assets` and the pull request description | [frontend-screenshots](screenshots/SCREENSHOTS.md) |
+| [`frontend-screenshots.yml`](../.github/workflows/frontend-screenshots.yml) | Screenshots of Storybook stories and app routes for a pull request, published to `pr-assets` and the pull request description | [frontend-screenshots](screenshots/SCREENSHOTS.md) |
 
 ## Calling a workflow
 

@@ -125,6 +125,33 @@ describe("parseRequestBlock()", () => {
       });
     });
 
+    it("reads only a block that starts the line", () => {
+      assert.equal(parseRequestBlock(" ```screenshots\nroutes: /\n```"), null);
+      assert.equal(parseRequestBlock("Text ```screenshots\nroutes: /\n```"), null);
+    });
+
+    it("skips an example of the block inside another fenced block", () => {
+      const body = [
+        "````markdown",
+        "```screenshots",
+        "routes: /example",
+        "```",
+        "````",
+        "~~~",
+        "```screenshots",
+        "~~~",
+        "```screenshots",
+        "routes: /real",
+        "```",
+      ].join("\n");
+
+      assert.deepEqual(parseRequestBlock(body), { routes: "/real" });
+    });
+
+    it("finds nothing in a block that is never closed", () => {
+      assert.equal(parseRequestBlock("```screenshots\nroutes: /"), null);
+    });
+
     it("refuses a line that is not one of the lists", () => {
       assert.throws(() => parseRequestBlock("```screenshots\nstory: a--b\n```"), /story: a--b/);
       assert.throws(() => parseRequestBlock("```screenshots\na--b\n```"));
@@ -204,20 +231,36 @@ describe("isStorySource()", () => {
 
 describe("needsStorybook()", () => {
   const request = { stories: [], routes: ["/"], viewports: [] };
+  const folders = {
+    "src/a/A/": ["A.tsx", "A.stories.tsx", "A.test.tsx"],
+    "src/b/B/": ["B.tsx", "B.test.tsx"],
+    "docs/": ["intro.mdx"],
+    "": ["README.md", "intro.mdx"],
+  };
+  const listDirectory = (directory) => folders[directory] ?? [];
 
   it("says yes for named stories", () => {
-    assert.equal(needsStorybook({ ...request, stories: ["a--b"], changedFiles: null }), true);
-  });
-
-  it("says yes for a changed source file and no for tests and other files", () => {
-    assert.equal(needsStorybook({ ...request, changedFiles: ["src/a/A/A.tsx"] }), true);
     assert.equal(
-      needsStorybook({ ...request, changedFiles: ["src/a/A/A.test.tsx", "README.md"] }),
-      false,
+      needsStorybook({ ...request, stories: ["a--b"], changedFiles: null }, listDirectory),
+      true,
     );
   });
 
+  it("says yes for a changed source file next to a story or docs file", () => {
+    assert.equal(needsStorybook({ ...request, changedFiles: ["src/a/A/A.tsx"] }, listDirectory), true);
+    assert.equal(needsStorybook({ ...request, changedFiles: ["docs/intro.mdx"] }, listDirectory), true);
+  });
+
+  it("says no for a change with no story near it, for tests and for other files", () => {
+    assert.equal(needsStorybook({ ...request, changedFiles: ["src/b/B/B.tsx"] }, listDirectory), false);
+    assert.equal(
+      needsStorybook({ ...request, changedFiles: ["src/a/A/A.test.tsx", "README.md"] }, listDirectory),
+      false,
+    );
+    assert.equal(needsStorybook({ ...request, changedFiles: ["src/gone/Gone.tsx"] }, listDirectory), false);
+  });
+
   it("says no for routes alone", () => {
-    assert.equal(needsStorybook({ ...request, changedFiles: null }), false);
+    assert.equal(needsStorybook({ ...request, changedFiles: null }, listDirectory), false);
   });
 });

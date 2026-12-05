@@ -1,4 +1,9 @@
-import { isRoute, isStoryId, isStorySource } from "./request.mjs";
+import {
+  getDirectory,
+  isRoute,
+  isStoryId,
+  isStorySource,
+} from "./request.mjs";
 
 // The list of pictures a run takes: every story and route of the request at
 // every viewport, each with the address it is opened at and its file name.
@@ -24,8 +29,8 @@ import { isRoute, isStoryId, isStorySource } from "./request.mjs";
 
 /** @typedef {{ entries: Record<string, { id: string, type: string, importPath: string }> }} StoryIndex */
 
-// Ports inside the capture's own container, away from the usual ones
-// (6006 for Storybook, 4173 and 5173 for Vite).
+// Away from the usual ports (6006 for Storybook, 4173 and 5173 for Vite), so a
+// run never meets a server that is already there.
 export const STORYBOOK_PORT = 6106;
 export const APP_PORT = 4180;
 export const STORYBOOK_ORIGIN = `http://127.0.0.1:${STORYBOOK_PORT}`;
@@ -35,9 +40,6 @@ export const MAX_SHOTS = 150;
 
 const COMMIT = /^[0-9a-f]{40}$/;
 const FILE_NAME = /^(story|route)-[\p{Ll}\p{N}A-Za-z0-9-]+-\d{3,4}x\d{3,4}\.png$/u;
-
-const getDirectory = (/** @type {string} */ file) =>
-  file.slice(0, file.lastIndexOf("/") + 1);
 
 /**
  * The stories of a change: those of a changed story file, and those that sit
