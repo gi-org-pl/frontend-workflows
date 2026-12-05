@@ -3,7 +3,8 @@ name: ci
 # Checks every change to this repository: the workflow files with actionlint,
 # the shell scripts with shellcheck, the Markdown with markdownlint, and the
 # tests of every workflow that has them (a tests/ directory under its top
-# level directory, e.g. pre-check/tests/).
+# level directory, e.g. pre-check/tests/): Python's unittest for test_*.py,
+# node --test for test_*.mjs and bash for test_*.sh.
 on:
   pull_request:
   push:
@@ -67,6 +68,9 @@ jobs:
             # unittest fails a directory without Python tests (exit 5).
             if compgen -G "$tests/test_*.py" > /dev/null; then
               python3 -m unittest discover -s "$tests" -v
+            fi
+            if compgen -G "$tests/test_*.mjs" > /dev/null; then
+              node --test "$tests"/test_*.mjs
             fi
             for script in "$tests"/test_*.sh; do
               if [ -f "$script" ]; then bash "$script"; fi

@@ -1,0 +1,339 @@
+name: frontend-screenshots
+
+# Reusable capture of the screenshots a pull request shows in its description:
+# stories from a static Storybook build and routes from a build of the app, at
+# a few viewport widths, in Chromium. Usage, inputs and the security model:
+# docs/screenshots/SCREENSHOTS.md.
+#
+# This file only orchestrates; the decisions live in screenshots/ and in
+# frontend-ci/ (the same setup and package manager handling as frontend-ci and
+# frontend-e2e), taken from the commit of this workflow file (job.workflow_sha):
+#   capture - the code of the pull request with a read-only token, no secret;
+#             only for a run started by hand or a pull request from a branch
+#             of the caller's repository - never a fork, never Dependabot.
+#   publish - no code of the caller: checks what capture produced, commits the
+#             pictures to the caller's pr-assets branch and writes them into
+#             the pull request description.
+#
+# Callers grant contents: write and pull-requests: write; each job takes only
+# what it needs. No secret is needed.
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "Runner label of the capture; GitHub-hosted by default"
+        type: string
+        default: "ubuntu-24.04"
+      label:
+        description: "Pull request label that starts a capture on a pull_request event"
+        type: string
+        default: "screenshots"
+      stories:
+        description: "Storybook story ids, comma-separated (a run by hand)"
+        type: string
+        default: ""
+      routes:
+        description: "App paths, comma-separated (a run by hand)"
+        type: string
+        default: ""
+      viewports:
+        description: "Viewport widths in px, comma-separated; empty: the pull request's block or 360,768,1440"
+        type: string
+        default: ""
+      pr:
+        description: "Pull request of the branch to publish to (a run by hand); empty: artifact only"
+        type: string
+        default: ""
+      node_version:
+        description: "Node version for actions/setup-node"
+        type: string
+        default: "24.x"
+      package_manager:
+        description: "yarn (1 or Berry without Plug'n'Play), npm or pnpm"
+        type: string
+        default: "yarn"
+      install_args:
+        description: "Extra arguments of the install command; the default skips install scripts"
+        type: string
+        default: "--ignore-scripts"
+      build_env:
+        description: "Newline-separated NAME=value lines for the builds and the capture; plain text, never a secret"
+        type: string
+        default: ""
+      storybook_script:
+        description: "package.json script that builds the static Storybook"
+        type: string
+        default: "storybook:build"
+      storybook_dir:
+        description: "Folder of the Storybook build, with its index.json"
+        type: string
+        default: "storybook-static"
+      build_script:
+        description: "package.json script that builds the app"
+        type: string
+        default: "build"
+      app_dir:
+        description: "Folder of the app build with its index.html; a path with no file gets index.html"
+        type: string
+        default: "build/client"
+      mocks_module:
+        description: "Module of the caller whose default export `async (page, shot)` prepares a page, e.g. mocks its API"
+        type: string
+        default: ""
+      locale:
+        description: "Browser locale"
+        type: string
+        default: "en-US"
+      timezone:
+        description: "Browser time zone"
+        type: string
+        default: "UTC"
+      workers:
+        description: "Pages captured at a time (1-8)"
+        type: number
+        default: 3
+      retention_days:
+        description: "Days the pictures are kept as an artifact"
+        type: number
+        default: 14
+
+permissions: {}
+
+jobs:
+  capture:
+    name: capture
+    # A run by hand needs write access to the repository. A pull request runs
+    # only from a branch of the caller's own repository - a fork's run gets no
+    # token that could publish, also not when someone labels it - and not
+    # from Dependabot; only the label starts it, or a push while it is on.
+    # This is not a defence against a fork, which runs its own copy of the
+    # caller's workflows: see docs/screenshots/SCREENSHOTS.md, "Security".
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        contains(github.event.pull_request.labels.*.name, inputs.label) &&
+        (github.event.action != 'labeled' || github.event.label.name == inputs.label))
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      # Reading the description and the changed files of the pull request.
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.request.outputs.pr }}
+      taken_on: ${{ steps.request.outputs.taken_on }}
+      shots: ${{ steps.plan.outputs.shots }}
+    env:
+      TOOLS: .frontend-workflows-tools
+      SCREENSHOTS_DIR: screenshots-out
+      STORYBOOK_DIR: ${{ inputs.storybook_dir }}
+      APP_DIR: ${{ inputs.app_dir }}
+      # Husky would install git hooks from a `prepare` script.
+      HUSKY: "0"
+    steps:
+      - name: Check out the commit to capture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      # Inside the workspace, so that the capture resolves the caller's
+      # @playwright/test from its node_modules.
+      - name: Check out the tools at the commit of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: |
+            frontend-ci
+            screenshots
+          persist-credentials: false
+          path: .frontend-workflows-tools
+
+      # Before anything of the pull request is installed or run, and the only
+      # step with the token: the runner's own Node, no dependency.
+      - name: Read what to capture
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          STORIES: ${{ inputs.stories }}
+          ROUTES: ${{ inputs.routes }}
+          VIEWPORTS: ${{ inputs.viewports }}
+          TAKEN_ON: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          {
+            node "$TOOLS/screenshots/cli.mjs" request
+            echo "pr=$PR"
+            echo "taken_on=$TAKEN_ON"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node and the dependencies
+        if: steps.request.outputs.storybook == 'true' || steps.request.outputs.app == 'true'
+        timeout-minutes: 10
+        uses: ./.frontend-workflows-tools/frontend-ci/setup
+        with:
+          node-version: ${{ inputs.node_version }}
+          package-manager: ${{ inputs.package_manager }}
+          working-directory: "."
+          install-args: ${{ inputs.install_args }}
+          env-vars: ${{ inputs.build_env }}
+
+      - name: Build Storybook
+        if: steps.request.outputs.storybook == 'true'
+        timeout-minutes: 15
+        env:
+          SCRIPT: ${{ inputs.storybook_script }}
+          STORYBOOK_DISABLE_TELEMETRY: "1"
+        run: '"$FRONTEND_CI" run "$SCRIPT"'
+
+      - name: Build the app
+        if: steps.request.outputs.app == 'true'
+        timeout-minutes: 15
+        env:
+          SCRIPT: ${{ inputs.build_script }}
+        run: '"$FRONTEND_CI" run "$SCRIPT"'
+
+      - name: List the pictures
+        id: plan
+        env:
+          TAKEN_ON: ${{ steps.request.outputs.taken_on }}
+        run: node "$TOOLS/screenshots/cli.mjs" plan >> "$GITHUB_OUTPUT"
+
+      - name: Read the Playwright version
+        id: playwright
+        if: steps.plan.outputs.shots != '0'
+        run: '"$FRONTEND_CI" playwright >> "$GITHUB_OUTPUT"'
+
+      - name: Restore the Playwright browser
+        id: browsers-cache
+        if: steps.plan.outputs.shots != '0'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-true-chromium
+
+      - name: Install the Playwright browser
+        if: steps.plan.outputs.shots != '0'
+        timeout-minutes: 10
+        env:
+          BROWSERS: chromium
+          ONLY_SHELL: "true"
+          CACHE_HIT: ${{ steps.browsers-cache.outputs.cache-hit }}
+        run: '"$FRONTEND_CI" browsers'
+
+      - name: Take the pictures
+        if: steps.plan.outputs.shots != '0'
+        timeout-minutes: 15
+        env:
+          MOCKS_MODULE: ${{ inputs.mocks_module }}
+          LOCALE: ${{ inputs.locale }}
+          TIMEZONE: ${{ inputs.timezone }}
+          WORKERS: ${{ inputs.workers }}
+        run: npx --no -- playwright test -c "$TOOLS/screenshots/playwright.config.mjs"
+
+      - name: Upload the pictures
+        if: steps.plan.outputs.shots != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots
+          path: |
+            screenshots-out/plan.json
+            screenshots-out/shots/
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention_days }}
+
+      - name: Upload the Playwright results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots-test-results
+          path: screenshots-out/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: publish
+    needs: capture
+    # Nothing to publish when nothing was captured.
+    if: needs.capture.outputs.pr != '' && needs.capture.outputs.shots != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the commit on pr-assets
+      pull-requests: write # the description
+    env:
+      TOOLS: .frontend-workflows-tools
+      SCREENSHOTS_DIR: screenshots-out
+      PR: ${{ needs.capture.outputs.pr }}
+      TAKEN_ON: ${{ needs.capture.outputs.taken_on }}
+    steps:
+      - name: Check out the tools at the commit of this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: screenshots
+          persist-credentials: false
+          path: .frontend-workflows-tools
+
+      - name: Download the pictures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: screenshots
+          path: screenshots-out
+
+      # plan.json and the pictures come from a job that ran the pull request's
+      # code: the script checks them (the commit, real PNG files, at most 4 MB
+      # each and 60 MB in all) and only the files it names are copied.
+      - name: Commit the pictures to pr-assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR" =~ ^[1-9][0-9]*$ && "$TAKEN_ON" =~ ^[0-9a-f]{40}$ ]] || { echo "Bad output of the capture job."; exit 1; }
+          mapfile -t files < <(node "$TOOLS/screenshots/cli.mjs" files)
+          (( ${#files[@]} )) || { echo "No pictures."; exit 1; }
+          dir="pr-$PR/${TAKEN_ON::7}"
+          work="$RUNNER_TEMP/pr-assets"
+          gh auth setup-git
+          git init -q -b pr-assets "$work"
+          git -C "$work" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2 3; do
+            # The branch is created with its first pictures when it is missing.
+            if git -C "$work" fetch -q --depth 1 origin pr-assets; then
+              git -C "$work" reset -q --hard FETCH_HEAD
+            fi
+            rm -rf "${work:?}/$dir"
+            mkdir -p "$work/$dir"
+            for file in "${files[@]}"; do cp "screenshots-out/shots/$file" "$work/$dir/"; done
+            git -C "$work" add -A "$dir"
+            if git -C "$work" diff --cached --quiet; then
+              echo "The same pictures are on pr-assets already."
+              break
+            fi
+            git -C "$work" -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore(pr-assets): screenshots for pull request $PR at ${TAKEN_ON::7} [skip ci]"
+            if git -C "$work" push -q origin HEAD:pr-assets; then break; fi
+            if [ "$attempt" = 3 ]; then echo "Could not push to pr-assets."; exit 1; fi
+          done
+          echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$(git -C "$work" rev-parse HEAD)/$dir" >> "$GITHUB_OUTPUT"
+
+      # Read just before it is written, so an edit made during the run is kept.
+      # An edit made with this token starts no workflow.
+      - name: Write the section into the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSETS_URL: ${{ steps.assets.outputs.url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BODY_FILE: ${{ runner.temp }}/body.md
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""' > "$BODY_FILE"
+          node "$TOOLS/screenshots/cli.mjs" section
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -F "body=@$BODY_FILE" --silent
