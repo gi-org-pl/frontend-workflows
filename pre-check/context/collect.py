@@ -102,17 +102,18 @@ def limit(env, key, default):
 
 def stored_review(gh, repo, number, since):
     """The state, the earlier findings and the text of the Pre-check comment,
-    read again from the workflow's own comment: its head must still be SINCE,
-    the commit the gate decided on, and its record must match the state's
-    fingerprint of it. Raises increment.Unclear."""
+    read again from the workflow's own comment: its anchor (the last complete
+    review, contracts.STATE_RE) must still be SINCE, the commit the gate
+    decided on, and its record must match the state's fingerprint of it.
+    Raises increment.Unclear."""
     body = contracts.pre_check_comment(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
     state = contracts.parse_state(contracts.comment_line(body, 1)) if body else None
-    if not state or state["head"] != since:
+    if not state or state["anchor"] != since:
         raise increment.Unclear("changed")
     earlier = contracts.decode_record(contracts.comment_line(body, 2), state["findings"])
     if earlier is None:
         raise increment.Unclear("changed")
-    if not SHA.match(state["merge_base"]):
+    if not SHA.match(state["anchor_merge_base"]):
         raise increment.Unclear("unknown")
     return state, earlier, body
 
@@ -132,8 +133,8 @@ def plan_increment(gh, env, pr, files, merge_base, excludes, special, full_lines
     try:
         state, earlier, body = stored_review(gh, repo, number, since)
         head_files = increment.files_of(gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, since, head)), "rebased")
-        base_files = [] if state["merge_base"] == merge_base else increment.files_of(
-            gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, state["merge_base"], merge_base)), "base")
+        base_files = [] if state["anchor_merge_base"] == merge_base else increment.files_of(
+            gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, state["anchor_merge_base"], merge_base)), "base")
     except (github.GitHubError, KeyError, TypeError, AttributeError):
         raise increment.Unclear("unknown")
     records, whole = increment.compute(head_files, base_files, files)
@@ -146,10 +147,10 @@ def plan_increment(gh, env, pr, files, merge_base, excludes, special, full_lines
     if classification["not_reviewed"] or lines > max_lines or lines * 100 > share * full_lines:
         raise increment.Unclear("large")
     return {"state": state, "earlier": earlier, "body": body, "classification": classification, "patch": patch,
-            "whole": whole, "description_changed": state["fingerprint"] != contracts.fingerprint(pr)}
+            "whole": whole, "description_changed": state["anchor_fingerprint"] != contracts.fingerprint(pr)}
 
 
-def write_previous(ctx_dir, ctx, since, earlier, body):
+def write_previous(ctx_dir, ctx, since, earlier, body, state):
     """previous.md: the earlier findings with the ids the reviewer refers to,
     and the earlier Pre-check comment as it was published - both quoted data
     (titles and bodies are the earlier reviewer's text about the pull
@@ -157,6 +158,11 @@ def write_previous(ctx_dir, ctx, since, earlier, body):
     findings = ["- id {} - {} - {}{} - {}".format(e["id"], e["severity"], e["path"], ":{}".format(e["line"]) if e["line"] else "",
                                                  e["title"]) for e in earlier]
     published = "\n".join(line for line in body.split("\n") if not line.startswith("<!-- gi-pre-check"))
+    if state["outcome"] not in contracts.CARRYABLE or state["head"] != since:
+        # A later run without a result replaced the comment: the text of the
+        # anchor's review is gone, its findings are in the record.
+        published = ("(Not available: a later run, on commit {}, ended without a result and replaced the comment. "
+                     "The findings above are those of the review of commit {}.)").format(state["head"], since)
     with open(os.path.join(ctx_dir, "previous.md"), "w", encoding="utf-8") as fh:
         fh.write("# The earlier review\n\nThe review this run builds on was for commit {}. Its findings, with the id "
                  "of each:\n\n".format(since))
@@ -232,7 +238,7 @@ def collect(gh, env):
                            "earlier": len(plan["earlier"])})
             with open(os.path.join(ctx_dir, "pr-diff.patch"), "w", encoding="utf-8") as fh:
                 fh.write(patch)
-            write_previous(ctx_dir, ctx, env["SINCE"], plan["earlier"], plan["body"])
+            write_previous(ctx_dir, ctx, env["SINCE"], plan["earlier"], plan["body"], plan["state"])
             increment_class, patch = plan["classification"], plan["patch"]
     with open(os.path.join(ctx_dir, "diff.patch"), "w", encoding="utf-8") as fh:
         fh.write(patch)

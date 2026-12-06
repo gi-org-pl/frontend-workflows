@@ -534,12 +534,13 @@ the same:
 - **When.** The gate (`incremental()` in [`gate.py`](../../pre-check/gate.py)) answers `run` with the commit to review
   the changes since when all of these hold; otherwise it answers `run` for a full review, and the comment says why:
   - the Pre-check comment - the workflow's own comment, the same source the carry-over and review events trust -
-    stores the result of a **finished and complete** review: "clean", "advisory", "changes needed" or "needs a person",
-    for which the reviewer read its whole diff, nothing of the change or its context was cut, every finding was kept
-    and nothing was withheld (`complete()` in `review/evaluate.py`). Only such a result leaves a **record of its
-    findings** (below). "Needs a person" counts when a rule about paths caused it (CI, dependencies, a change without
-    a diff), not an incomplete reading,
-  - it was written by this version with the **same review settings** (the workflow commit, the model,
+    names an **anchor**: the last **finished and complete** review, "clean", "advisory", "changes needed" or "needs a
+    person", for which the reviewer read its whole diff, nothing of the change or its context was cut, every finding
+    was kept and nothing was withheld (`complete()` in `review/evaluate.py`). Only such a result leaves a **record of
+    its findings** (below). "Needs a person" counts when a rule about paths caused it (CI, dependencies, a change
+    without a diff), not an incomplete reading. The anchor is the stored result itself, or the last one before runs
+    that ended without a result (see "Runs without a result" below),
+  - the anchor was reviewed by this version with the **same review settings** (the workflow commit, the model,
     `standards_ref`, `max_diff_lines`, `exclude_paths`, `doc_repos`): a new version of the pre-check or other settings
     review in full,
   - the commit it is for is an **ancestor of the new head**, or the new head itself (the compare API answers "ahead"
@@ -599,14 +600,36 @@ the same:
   leaves room for it within GitHub's limit; a record over 10 000 characters is not stored, and the next run reviews in
   full. A carried-over result keeps its record.
 - **Before publishing**, the review job reads the stored state and the record again and publishes only while they are
-  still the ones the review was built on (the same commit, the same record); otherwise the run publishes nothing and
-  fails as superseded. Every check of a publication applies as well: the head, the diff, the description and the draft
-  state, newer events. "Needs a person" still needs an approval of the **new** head, or a ruleset that requires one.
+  still the ones the review was built on (the same anchor commit, the same record); otherwise the run publishes
+  nothing and fails as superseded. Every check of a publication applies as well: the head, the diff, the description
+  and the draft state, newer events. "Needs a person" still needs an approval of the **new** head, or a ruleset that
+  requires one.
 - **The price.** An incremental review trusts the earlier one for what did not change: a problem the earlier review
   missed in code the new commits did not touch is not looked for again, and a finding the reviewer reports as fixed is
-  gone on its word (as a full review could miss it as well). A run that fails or is not pre-checked leaves no record,
-  so the push after it reviews in full. A full review happens whenever the conditions above do not hold, and "Re-run
-  all jobs" asks for one at any time.
+  gone on its word (as a full review could miss it as well). A full review happens whenever the conditions above do
+  not hold, and "Re-run all jobs" asks for one at any time.
+- **Runs without a result keep the anchor.** A run that ends without a result replaces the Pre-check comment with "not
+  finished" (the reviewer did not complete, for example at the usage limit; its output was invalid; the gate failed),
+  "not pre-checked" (a draft, the run limit, no secret) or "not current" (the base moved and changed the diff). Such a
+  run keeps the anchor of the comment it replaces - the commit, merge base, settings and description fingerprint of the
+  last complete review, and the record of its findings, kept only when the record matches its fingerprint - so the
+  next push is still an incremental review against that review, the increment spanning everything since its commit,
+  with every check above (ancestry, settings). The run's own outcome stays "invalid" or "skipped": it fails the check,
+  a review event never passes on it, it is never carried over, and the state line keeps the anchor in separate fields
+  (`anchor`, `anchor_merge_base`, `anchor_config`, `anchor_fingerprint`, `findings`), so it is never taken for a
+  complete review of its own head. A superseded run writes nothing and so changes nothing. Any other published result
+  that is not complete (the reviewer did not read everything, a cut, a withheld output) has no anchor: the next push
+  reviews in full. When the comment the reviewer builds on is that of such a run, `previous.md` says that the text of
+  the earlier review is no longer there; its findings come from the record.
+- **Threads of fixed findings are resolved.** After an incremental review is published, the review job resolves the
+  inline threads of the earlier findings in "Fixed since `<commit>`" (`review/resolve.py`), conservatively: only an
+  unresolved thread whose first comment the workflow posted for that very finding (its `gi-pre-check-finding <id>`
+  marker), all of whose comments GitHub listed, and in which **every comment is the workflow's own**. A thread anyone
+  else replied to stays open - the reply may dispute the fix or ask something the workflow cannot answer, so the person
+  who replied, or the reviewer, resolves it. No thread of a person, of another bot or of a finding still open is
+  touched. It uses the review job's token with `pull-requests: write`, which the job already has for the inline
+  comments (GitHub's `resolveReviewThread` mutation needs nothing more): no new permission for callers. Resolving is a
+  convenience; a failure is a warning and never changes the check.
 
 ## Approval
 
@@ -784,6 +807,7 @@ pre-check/
     package.py                  redacts the result and hands it, with the scope, to the review job as an artifact
     evaluate.py                 the authoritative outcome, from the complete validated result and scope
     render.py                   presentation only: the comment and the inline comments
+    resolve.py                  resolves the workflow's own threads of findings found fixed
   tests/                        test_context, test_evaluate, test_render, test_gate, test_evidence, test_report.sh
 docs/pre-check/
   PROCESS.md                    this document

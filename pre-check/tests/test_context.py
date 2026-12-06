@@ -565,16 +565,23 @@ EARLIER = [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts"
             "title": "Off-by-one in the loop"}]
 
 
-def stored_comment(findings=EARLIER, head=SINCE, merge_base=OLD_MB, fingerprint=None, record=None):
+def stored_comment(findings=EARLIER, head=SINCE, merge_base=OLD_MB, fingerprint=None, record=None, anchor=None,
+                   outcome="changes"):
+    """The Pre-check comment of a complete review of HEAD (its own anchor),
+    or, with ANCHOR and OUTCOME "invalid", that of a later run on HEAD that
+    ended without a result and kept the anchor of the review of ANCHOR."""
     payload = contracts.encode_record(findings)
     digest = record if record is not None else contracts.record_fingerprint(payload)
-    state = ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} outcome=changes "
-             "merge_base={} patches={} config={} reviewed={} findings={} -->").format(
-                 fingerprint or contracts.fingerprint({"body": "", "draft": False}), head, "b" * 40, merge_base,
-                 "e" * 64, "9" * 64, head, digest)
+    fingerprint = fingerprint or contracts.fingerprint({"body": "", "draft": False})
+    state = ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} outcome={} "
+             "merge_base={} patches={} config={} reviewed={} findings={} anchor={} anchor_merge_base={} "
+             "anchor_config={} anchor_fingerprint={} -->").format(
+                 fingerprint, head, "b" * 40, outcome, merge_base, "e" * 64, "9" * 64, head, digest, anchor or head,
+                 merge_base, "9" * 64, fingerprint)
+    text = (["## Pre-check: ❌ changes needed · 1 blocking finding", "", "Earlier summary."] if outcome == "changes" else
+            ["## Pre-check: ❌ not finished · the reviewer did not complete", "", "Nothing was decided."])
     return {"user": {"login": "github-actions[bot]"},
-            "body": "\n".join([contracts.MARKER, state, contracts.RECORD_PREFIX + payload + " -->",
-                               "## Pre-check: ❌ changes needed · 1 blocking finding", "", "Earlier summary."])}
+            "body": "\n".join([contracts.MARKER, state, contracts.RECORD_PREFIX + payload + " -->"] + text)}
 
 
 class CollectIncrementalTest(unittest.TestCase):
@@ -641,6 +648,19 @@ class CollectIncrementalTest(unittest.TestCase):
         self.assertEqual((scope["review"]["mode"], scope["review"]["files"]), ("incremental", ["src/a.ts"]))
         self.assertNotIn("src/c.ts", texts["diff.patch"])
 
+    def test_a_run_without_a_result_keeps_the_last_complete_review(self):
+        # The comment is now that of a run on another commit that did not
+        # finish; it kept the anchor: the review of SINCE and its findings.
+        routes = self.routes(comments=[stored_comment(head="f" * 40, anchor=SINCE, outcome="invalid")])
+        scope, texts = self.collect(routes)
+        self.assertEqual((scope["review"]["mode"], scope["review"]["since"]), ("incremental", SINCE))
+        self.assertIn("0123456789abcdef", texts["previous.md"])
+        self.assertIn("Not available: a later run, on commit " + "f" * 40, texts["previous.md"])
+        self.assertNotIn("not finished", texts["previous.md"])
+        # The gate decided on another anchor: full.
+        routes = self.routes(comments=[stored_comment(head=SINCE, anchor="f" * 40, outcome="invalid")])
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "changed")
+
     def test_a_changed_description_is_judged_again(self):
         routes = self.routes(comments=[stored_comment(fingerprint="f" * 64)])
         scope, texts = self.collect(routes)
@@ -654,7 +674,7 @@ class CollectIncrementalTest(unittest.TestCase):
             ({}, {"comments": [stored_comment(record="7" * 64)]}, "changed"),
             ({}, {"comments": []}, "changed"),
             ({}, {"comments": [dict(stored_comment(), user={"login": "someone"})]}, "changed"),
-            ({}, {"comments": [stored_comment(merge_base="none")]}, "unknown"),
+            ({}, {"comments": [stored_comment(merge_base="none")]}, "changed"),
             ({"GITHUB_RUN_ATTEMPT": "2"}, {}, "rerun"),
             ({"INCREMENTAL_MAX_LINES": "0"}, {}, "off"),
             ({}, {"status": "diverged"}, "rebased"),

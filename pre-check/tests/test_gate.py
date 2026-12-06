@@ -139,11 +139,21 @@ def record(name="src/a.ts", patch="@@ -1 +1 @@\n-a\n+b", status="modified", sha=
     return data
 
 
-def state_line(patches, fingerprint, config, outcome="clean", head=OLD_HEAD, reviewed=None, findings=None):
+def anchor_fields(findings, anchor, config, fingerprint):
+    """The anchor part of a state line: findings=none, or the last complete
+    review (contracts.STATE_RE)."""
+    if findings == "none":
+        return " findings=none"
+    return " findings={} anchor={} anchor_merge_base={} anchor_config={} anchor_fingerprint={}".format(
+        findings, anchor, BASE, config, fingerprint)
+
+
+def state_line(patches, fingerprint, config, outcome="clean", head=OLD_HEAD, reviewed=None, findings=None,
+               anchor=None, anchor_config=None):
     return ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} outcome={} "
             "merge_base={} patches={} config={} reviewed={}{} -->").format(
                 fingerprint, head, BASE, outcome, BASE, patches, config, reviewed or head,
-                " findings=" + findings if findings else "")
+                anchor_fields(findings, anchor or head, anchor_config or config, fingerprint) if findings else "")
 
 
 def comment(line, login="github-actions[bot]"):
@@ -394,9 +404,14 @@ class ContractsTest(unittest.TestCase):
 
     def test_the_findings_fingerprint_is_read_when_there_is_one(self):
         line = state_line("e" * 64, "f" * 64, "9" * 64, findings="8" * 64)
-        self.assertEqual(gate.contracts.parse_state(line)["findings"], "8" * 64)
-        self.assertEqual(gate.contracts.parse_state(state_line("e" * 64, "f" * 64, "9" * 64))["findings"], "none")
+        state = gate.contracts.parse_state(line)
+        self.assertEqual([state[k] for k in gate.contracts.ANCHOR_FIELDS], ["8" * 64, OLD_HEAD, BASE, "9" * 64, "f" * 64])
+        for line in (state_line("e" * 64, "f" * 64, "9" * 64), state_line("e" * 64, "f" * 64, "9" * 64, findings="none")):
+            self.assertEqual({gate.contracts.parse_state(line)[k] for k in gate.contracts.ANCHOR_FIELDS}, {"none"})
         self.assertIsNone(gate.contracts.parse_state(state_line("e" * 64, "f" * 64, "9" * 64, findings="x")))
+        # A record without its anchor is not a state line.
+        self.assertIsNone(gate.contracts.parse_state(state_line("e" * 64, "f" * 64, "9" * 64).replace(
+            " -->", " findings=" + "8" * 64 + " -->")))
 
 
 EARLIER = [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT",
@@ -528,8 +543,10 @@ class IncrementalTest(unittest.TestCase):
             ({}, [comment(state_line("e" * 64, "f" * 64, gate.contracts.config_fingerprint(env())))], "incomplete"),
             ({}, [comment("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} "
                           "outcome=clean -->".format("f" * 64, OLD_HEAD, BASE))], "older"),
-            ({}, [comment(self.stored(outcome="invalid"))], "first"),
-            ({}, [comment(self.stored(outcome="skipped"))], "first"),
+            ({}, [comment(self.stored(outcome="invalid", findings="none"))], "first"),
+            ({}, [comment(self.stored(outcome="skipped", findings="none"))], "first"),
+            # A run without a result after a complete review with other settings.
+            ({}, [comment(self.stored(outcome="invalid", head=HEAD, anchor=OLD_HEAD, anchor_config="7" * 64))], "settings"),
             ({}, [], "first"),
             ({}, [comment(self.stored(), login="someone")], "first"),
         ]
@@ -543,6 +560,23 @@ class IncrementalTest(unittest.TestCase):
             self.assertEqual(self.decide(self.gh(comments=[comment(self.stored(outcome=outcome))]))[1],
                              {"since": OLD_HEAD}, outcome)
 
+    def test_runs_without_a_result_keep_the_last_complete_review(self):
+        # A run that did not finish or was not pre-checked (here on HEAD
+        # itself, then on an intermediate commit) keeps the anchor before it:
+        # the next push builds on the review of OLD_HEAD, and the increment
+        # spans everything since.
+        for head in (HEAD, "d" * 40):
+            for outcome in ("invalid", "skipped"):
+                stored = self.stored(outcome=outcome, head=head, anchor=OLD_HEAD)
+                self.assertEqual(self.decide(self.gh(comments=[comment(stored)]))[1], {"since": OLD_HEAD}, (head, outcome))
+        # Its outcome is never carried over.
+        carry = CarryOverTest()
+        stored = state_line(carry.patches(), gate.contracts.fingerprint(carry.pr()), gate.contracts.config_fingerprint(env()),
+                            outcome="invalid", findings="8" * 64, anchor=OLD_HEAD)
+        github = carry.gh(comments=[comment(stored)])
+        github.routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_HEAD, HEAD)] = {"status": "ahead"}
+        self.assertEqual(self.decide(github)[:2], ("run", {"since": OLD_HEAD}))
+
     def test_an_api_failure_reviews_everything(self):
         self.assertEqual(self.decide(self.gh(status=GitHubError("down")))[1], {"full": "unknown"})
         github = self.gh()
@@ -552,7 +586,8 @@ class IncrementalTest(unittest.TestCase):
     def test_a_carry_over_comes_first(self):
         # A byte-identical head is carried over without any review.
         carry = CarryOverTest()
-        github = carry.gh(comments=[comment(carry.stored().replace(" -->", " findings=" + "8" * 64 + " -->"))])
+        github = carry.gh(comments=[comment(carry.stored().replace(" -->", anchor_fields(
+            "8" * 64, OLD_HEAD, gate.contracts.config_fingerprint(env()), "f" * 64) + " -->"))])
         github.routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_HEAD, HEAD)] = {"status": "ahead"}
         self.assertEqual(self.decide(github)[0], "carry")
 

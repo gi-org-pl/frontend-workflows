@@ -282,16 +282,31 @@ MARKER = "<!-- gi-pre-check -->"
 BOT = "github-actions[bot]"
 
 # The hidden second line of the Pre-check comment (report.sh writes it). The
-# fields after the outcome came with the carry-over, `findings` with the
+# fields after the outcome came with the carry-over, the rest with the
 # incremental review; a line without them, from an older version, is still
 # read, and its result is never carried over or built on.
+#
+# The fields from `findings` on name the ANCHOR: the last complete review, the
+# one an incremental review builds on - its commit, the merge base of its
+# diff, its review settings, the fingerprint of the description it judged,
+# and the fingerprint of the record of its findings (the third line). A
+# complete review is its own anchor. A run that ends without a result (it did
+# not finish, was not pre-checked, or the base moved under it) keeps the
+# anchor of the comment it replaces, so that the next push still builds on
+# that review; its own outcome stays "invalid" or "skipped", which never
+# passes, is never carried over and is never built on as such. Every other
+# result has no anchor (`none`), and the next run reviews in full.
 STATE_RE = re.compile(
     r"^<!-- gi-pre-check-state event_time=(?P<event_time>[0-9TZ:-]{20}) fingerprint=(?P<fingerprint>[0-9a-f]{64}|none)"
     r" head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}|none) outcome=(?P<outcome>[a-z]+)"
     r"(?: merge_base=(?P<merge_base>[0-9a-f]{40}|none) patches=(?P<patches>[0-9a-f]{64}|none)"
     r" config=(?P<config>[0-9a-f]{64}|none) reviewed=(?P<reviewed>[0-9a-f]{40})"
-    r"(?: findings=(?P<findings>[0-9a-f]{64}|none))?)? -->$")
-STATE_FIELDS = ("head", "outcome", "fingerprint", "base", "merge_base", "patches", "config", "reviewed", "findings")
+    r"(?: findings=(?P<findings>[0-9a-f]{64}) anchor=(?P<anchor>[0-9a-f]{40})"
+    r" anchor_merge_base=(?P<anchor_merge_base>[0-9a-f]{40}) anchor_config=(?P<anchor_config>[0-9a-f]{64})"
+    r" anchor_fingerprint=(?P<anchor_fingerprint>[0-9a-f]{64}|none)| findings=none)?)? -->$")
+STATE_FIELDS = ("head", "outcome", "fingerprint", "base", "merge_base", "patches", "config", "reviewed", "findings",
+                "anchor", "anchor_merge_base", "anchor_config", "anchor_fingerprint")
+ANCHOR_FIELDS = ("findings", "anchor", "anchor_merge_base", "anchor_config", "anchor_fingerprint")
 
 # The outcomes of a finished review, which a byte-identical pull request may
 # carry over to its new head. Not "invalid" or "skipped": they decide nothing.

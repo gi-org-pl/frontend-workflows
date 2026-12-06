@@ -323,6 +323,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # Inline comments, and resolving the workflow's own threads of findings
+      # an incremental review found fixed (review/resolve.py).
       pull-requests: write
       issues: write
       checks: read

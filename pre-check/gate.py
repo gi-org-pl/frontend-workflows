@@ -170,13 +170,15 @@ def incremental(gh, env):
     - a first attempt: "Re-run all jobs" (and "Re-run failed jobs") review
       everything,
     - incremental reviews are on (INCREMENTAL_MAX_LINES above 0),
-    - the stored result is of a finished review, written by a version that
-      records the review settings, with the same settings (the workflow
-      commit among them), and of a complete review - one that left a record
-      of its findings: the reviewer read its whole diff, nothing was cut and
-      nothing withheld,
-    - its head is an ancestor of this head, or this head itself (the compare
-      API says "ahead" or "identical"): not after a rebase or a force-push.
+    - the state line names an anchor (contracts.STATE_RE): a complete review
+      - one that left a record of its findings: the reviewer read its whole
+      diff, nothing was cut and nothing withheld - either the stored result
+      itself, or the last one before runs that ended without a result,
+    - the anchor was reviewed with the same settings (the workflow commit
+      among them),
+    - its commit is an ancestor of this head, or this head itself (the
+      compare API says "ahead" or "identical"): not after a rebase or a
+      force-push. The increment then spans everything since that commit.
     Any API failure means a full review."""
     if env.get("RUN_ATTEMPT", "1") != "1":
         return {"full": "rerun"}
@@ -189,21 +191,26 @@ def incremental(gh, env):
         state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
     except (github.GitHubError, KeyError, TypeError, AttributeError):
         return {"full": "unknown"}
-    if not state or state["outcome"] not in contracts.CARRYABLE:
+    if not state:
         return {"full": "first"}
     if state["config"] == "none":
         return {"full": "older"}
-    if state["config"] != contracts.config_fingerprint(env):
-        return {"full": "settings"}
+    config = contracts.config_fingerprint(env)
     if state["findings"] == "none":
-        return {"full": "incomplete"}
+        # No anchor: no complete review to build on (a run without a result
+        # keeps the anchor before it, so here there was none).
+        if state["config"] != config:
+            return {"full": "settings"}
+        return {"full": "incomplete" if state["outcome"] in contracts.CARRYABLE else "first"}
+    if state["anchor_config"] != config:
+        return {"full": "settings"}
     try:
-        status = gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, state["head"], head)).get("status")
+        status = gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, state["anchor"], head)).get("status")
     except (github.GitHubError, KeyError, TypeError, AttributeError):
         return {"full": "unknown"}
     if status not in ("ahead", "identical"):
         return {"full": "rebased"}
-    return {"since": state["head"]}
+    return {"since": state["anchor"]}
 
 
 def carry_over(gh, env):

@@ -46,12 +46,16 @@ commits; callers change nothing.
   every earlier finding again; one it does not report fixed stays in the result, and an earlier blocking finding stays
   blocking. A finding given again keeps its inline comment. The comment always says which review ran - "Reviewed the
   changes since `<commit>`" or "Full review of the pull request" with the reason - and lists the earlier findings
-  fixed. Full reviews as before after a rebase or force-push, with other review settings or a new version of the
-  workflow, after a run that did not finish or did not read everything, on any re-run, and when the changes since are
-  over the new optional inputs `incremental_max_lines` (default 1000; `0` turns incremental reviews off) or
-  `incremental_max_share` (default 50 % of the changed lines of the whole diff). The Pre-check comment gains a third
-  hidden line, the record of the findings of a complete review, and the state line its fingerprint (`findings=`); the
-  reviewer's output gains `earlier_findings` and `earlier_id`.
+  fixed; the workflow resolves its own inline threads of those findings, only where nobody else replied (with the
+  `pull-requests: write` the review job already has). A run that ends without a result (not finished, e.g. at the
+  usage limit; not pre-checked; not current) keeps the last complete review as the anchor, so the next push still
+  builds on it; its own outcome still fails and is never built on or carried over. Full reviews as before after a
+  rebase or force-push, with other review settings or a new version of the workflow, after a published result that
+  did not read everything, on any re-run, and when the changes since are over the new optional inputs
+  `incremental_max_lines` (default 1000; `0` turns incremental reviews off) or `incremental_max_share` (default 50 %
+  of the changed lines of the whole diff). The Pre-check comment gains a third hidden line, the record of the findings
+  of the anchor, and the state line the anchor (`findings`, `anchor`, `anchor_merge_base`, `anchor_config`,
+  `anchor_fingerprint`); the reviewer's output gains `earlier_findings` and `earlier_id`.
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review).
 
 ## 2.2.0 - 2026-11-05

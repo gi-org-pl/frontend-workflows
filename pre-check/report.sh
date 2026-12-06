@@ -14,7 +14,8 @@
 #   publish     the review job: dispatches to one of the modes below
 #   start       create the labels if missing and take them off before a review
 #   notchecked  outcome "skipped" (SKIP_REASON): labels off, the comment says
-#               so, exit 1
+#               so, exit 1 (it keeps the anchor of the stored comment, see
+#               keep_anchor; so do "error" and a result that is not current)
 #   queue       merge_group: outcome "queued" if every pull request in the entry
 #               - the one its branch names and every entry ahead of it in
 #               the queue (review/merge_group.py) - passed this check on its
@@ -57,8 +58,9 @@ STATE="gi-pre-check-state"
 [[ "${EVENT_TIME:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || EVENT_TIME=""
 [[ "${FINGERPRINT:-}" =~ ^[0-9a-f]{64}$ ]] || FINGERPRINT=""
 [[ "${CONFIG:-}" =~ ^[0-9a-f]{64}$ ]] || CONFIG=""
-# Set only by this script, from a complete review or a stored record.
-FINDINGS="" RECORD=""
+# The anchor the comment stores (contracts.STATE_RE): set only by this script,
+# from a complete review, or kept from the stored comment.
+FINDINGS="" RECORD="" ANCHOR="" ANCHOR_MERGE_BASE="" ANCHOR_CONFIG="" ANCHOR_FINGERPRINT=""
 
 finish() { # outcome: exit with the status the contract gives it
   if python3 "$CONTRACTS" passes "$1"; then exit 0; fi
@@ -246,20 +248,42 @@ guard() {
   fi
 }
 
-# The record of the findings this comment stores (FINDINGS, its fingerprint,
-# and RECORD, the payload; contracts.py record), written with the state only
-# when both are well-formed; otherwise the state says findings=none, and the
-# next run reviews in full.
+# Keeps the anchor of the stored comment - the last complete review, with the
+# record of its findings - for a run that ends without a result and replaces
+# the comment: the next push then still builds on that review. Only an anchor
+# whose record matches its fingerprint is kept; the run's own outcome stays
+# "invalid" or "skipped", which never passes and is never built on as such.
+keep_anchor() {
+  local fields line kept
+  FINDINGS="" RECORD="" ANCHOR="" ANCHOR_MERGE_BASE="" ANCHOR_CONFIG="" ANCHOR_FINGERPRINT=""
+  fields=$(stored_state) || return 0
+  read -r _ _ _ _ _ _ _ _ FINDINGS ANCHOR ANCHOR_MERGE_BASE ANCHOR_CONFIG ANCHOR_FINGERPRINT <<< "$fields" || true
+  line=$(stored_record) || line=""
+  kept=$(mktemp)
+  if python3 "$CONTRACTS" earlier "$line" "${FINDINGS:-none}" "$kept"; then
+    RECORD=${line#<!-- gi-pre-check-findings }
+    RECORD=${RECORD% -->}
+  else
+    FINDINGS="" RECORD="" ANCHOR="" ANCHOR_MERGE_BASE="" ANCHOR_CONFIG="" ANCHOR_FINGERPRINT=""
+  fi
+}
+
+# The anchor this comment stores (FINDINGS, the fingerprint of the record,
+# RECORD, its payload, and the commit, merge base, settings and description
+# fingerprint of that review), written with the state only when all of it is
+# well-formed; otherwise the state says findings=none, and the next run
+# reviews in full.
 upsert_comment() {
-  local file="$1" id stamped record=""
+  local file="$1" id stamped record="" anchor=" findings=none"
   if [ -n "$EVENT_TIME" ]; then
-    if [[ "${FINDINGS:-}" =~ ^[0-9a-f]{64}$ ]] && [[ "${RECORD:-}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+    if [[ "${FINDINGS:-}" =~ ^[0-9a-f]{64}$ ]] && [[ "${RECORD:-}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
+      && [[ "${ANCHOR:-}" =~ ^[0-9a-f]{40}$ ]] && [[ "${ANCHOR_MERGE_BASE:-}" =~ ^[0-9a-f]{40}$ ]] \
+      && [[ "${ANCHOR_CONFIG:-}" =~ ^[0-9a-f]{64}$ ]] && [[ "${ANCHOR_FINGERPRINT:-}" =~ ^([0-9a-f]{64}|none)$ ]]; then
       record="<!-- gi-pre-check-findings $RECORD -->"
-    else
-      FINDINGS=none
+      anchor=" findings=$FINDINGS anchor=$ANCHOR anchor_merge_base=$ANCHOR_MERGE_BASE anchor_config=$ANCHOR_CONFIG anchor_fingerprint=$ANCHOR_FINGERPRINT"
     fi
     stamped=$(mktemp)
-    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA} findings=${FINDINGS:-none} -->"; [ -z "$record" ] || echo "$record"; sed -n '2,$p' "$file"; } > "$stamped"
+    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA}$anchor -->"; [ -z "$record" ] || echo "$record"; sed -n '2,$p' "$file"; } > "$stamped"
     file="$stamped"
   fi
   id=$(comment_id) || id=""
@@ -326,6 +350,7 @@ notchecked)
   # The headline gives the reason in a few words: up to its first ";" or ",".
   short="${SKIP_REASON:-the run was skipped}"
   short="${short%%[;,]*}"
+  keep_anchor
   STORED_OUTCOME=skipped
   note_comment "⏭️ not pre-checked · ${short%.}" "Commit \`${HEAD_SHA:0:7}\` was not pre-checked: ${SKIP_REASON:-the run was skipped.} A person reviews this pull request; the \`frontend-pre-check / review\` check fails until a pre-check runs, so merging needs a person with the right to bypass it." \
     || echo "::warning::Could not update the Pre-check comment."
@@ -382,6 +407,7 @@ error)
     *) short="the reviewer did not complete"; text="the reviewer did not complete (a common cause is the usage limit of the subscription; re-run the job later)." ;;
   esac
   guard || true
+  keep_anchor
   STORED_OUTCOME=invalid
   note_comment "❌ not finished · $short" "Commit \`${HEAD_SHA:0:7}\`: $text See the [workflow run]($RUN_URL). Nothing was decided: a person reviews the pull request."
   echo "::error title=Pre-check::The pre-check did not finish."
@@ -474,7 +500,8 @@ carry)
     exit 1
   fi
   # The stored result as it is now: still the one the gate compared with.
-  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED stored_findings < <(stored_state || true) || true
+  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED stored_findings stored_anchor \
+    stored_anchor_merge_base stored_anchor_config stored_anchor_fingerprint < <(stored_state || true) || true
   if [ "${stored_patches:-}" != "$PATCHES" ] || [ "${stored_fingerprint:-}" != "$FINGERPRINT" ] \
     || [ "${stored_config:-}" != "$CONFIG" ] || ! [[ "${REVIEWED:-}" =~ ^[0-9a-f]{40}$ ]] \
     || ! python3 "$CONTRACTS" carryable "${stored_outcome:-none}"; then
@@ -492,12 +519,14 @@ carry)
     echo "::error title=Pre-check::Could not read the Pre-check comment, so nothing is carried over. Use \"Re-run all jobs\" to review it."
     exit 1
   fi
-  # The record of the findings goes with the result, so that a later
-  # incremental review can build on the carried-over one; one that does not
-  # match the stored fingerprint is dropped (the next run reviews in full).
+  # The anchor - the complete review and the record of its findings - goes
+  # with the result unchanged, so that a later incremental review can build
+  # on it; one whose record does not match its fingerprint is dropped (the
+  # next run reviews in full).
   record_line=$(sed -n 3p "$out/stored.md" | tr -d '\r')
   if python3 "$CONTRACTS" earlier "$record_line" "${stored_findings:-none}" "$out/earlier.json"; then
-    FINDINGS=$stored_findings
+    FINDINGS=$stored_findings ANCHOR=${stored_anchor:-} ANCHOR_MERGE_BASE=${stored_anchor_merge_base:-}
+    ANCHOR_CONFIG=${stored_anchor_config:-} ANCHOR_FINGERPRINT=${stored_anchor_fingerprint:-}
     RECORD=${record_line#<!-- gi-pre-check-findings }
     RECORD=${RECORD% -->}
   fi
@@ -548,8 +577,8 @@ earlier=()
 if [ "$(jq -r '.review.mode // "full"' "$SCOPE_FILE")" = incremental ]; then
   since=$(jq -r '.review.since // ""' "$SCOPE_FILE")
   built_on=$(jq -r '.review.record // ""' "$SCOPE_FILE")
-  read -r stored_head _ _ _ _ _ _ _ stored_findings < <(stored_state || true) || true
-  if ! [[ "$since" =~ ^[0-9a-f]{40}$ ]] || [ "${stored_head:-}" != "$since" ] || [ "${stored_findings:-}" != "$built_on" ] \
+  read -r _ _ _ _ _ _ _ _ stored_findings stored_anchor _ < <(stored_state || true) || true
+  if ! [[ "$since" =~ ^[0-9a-f]{40}$ ]] || [ "${stored_anchor:-}" != "$since" ] || [ "${stored_findings:-}" != "$built_on" ] \
     || ! python3 "$CONTRACTS" earlier "$(stored_record || true)" "$built_on" "$out/earlier.json"; then
     superseded "the stored result this incremental review builds on changed after the review started."
   fi
@@ -580,13 +609,18 @@ outcome=$(jq -r .outcome "$out/evaluation.json")
 # incremental review.
 STORED_OUTCOME="$outcome"
 read -r FINDINGS RECORD < <(python3 "$CONTRACTS" record "$out/evaluation.json" | tr -d '\r') || true
+# A complete review is its own anchor.
+if [ -n "${FINDINGS:-}" ]; then
+  ANCHOR=$HEAD_SHA ANCHOR_MERGE_BASE=$MERGE_BASE ANCHOR_CONFIG=$CONFIG ANCHOR_FINGERPRINT=${FINGERPRINT:-none}
+fi
 if [ "$(jq -r .withheld "$out/evaluation.json")" = true ]; then
   python3 "$HERE/review/render.py" withheld "$out/evaluation.json" "$out"
 fi
 
 if ! guard; then
   remove_labels
-  STORED_OUTCOME=invalid FINDINGS="" RECORD=""
+  keep_anchor
+  STORED_OUTCOME=invalid
   note_comment "❌ not current · the base branch moved and changed the diff" "The base branch moved while commit \`${HEAD_SHA:0:7}\` was being reviewed, and the diff of the pull request changed with it (another merge base and other patches), so the result is not published. Re-run the job." || true
   echo "::error title=Pre-check::The base branch moved during the review and changed the diff; re-run the job."
   exit 1
@@ -632,6 +666,14 @@ LABEL_SET=true
 # A push or a newer event between the last guard and the label: the label
 # comes off again (leave() does it when the guard ends the run).
 guard || { remove_labels; exit 1; }
+
+# The inline threads of earlier findings this incremental review found fixed:
+# only the workflow's own threads nobody else replied to (review/resolve.py).
+# A convenience; it never changes the check.
+if [ "$(jq -r '(.fixed // []) | length' "$out/evaluation.json")" != 0 ]; then
+  python3 "$HERE/review/resolve.py" "$REPO" "$PR_NUMBER" "$out/evaluation.json" \
+    || echo "::warning title=Pre-check::Could not resolve the threads of fixed findings."
+fi
 
 # Usage, as far as the run reports it; only numbers, a fixed word and tool names.
 if [ -n "${USAGE_JSON:-}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
