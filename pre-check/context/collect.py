@@ -56,6 +56,7 @@ import diff  # noqa: E402
 import documents  # noqa: E402
 import github  # noqa: E402
 import increment  # noqa: E402
+import stored  # noqa: E402
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 # The earlier Pre-check comment is at most 65536 characters; never cut.
@@ -104,9 +105,12 @@ def stored_review(gh, repo, number, since):
     """The state, the earlier findings and the text of the Pre-check comment,
     read again from the workflow's own comment: its anchor (the last complete
     review, contracts.STATE_RE) must still be SINCE, the commit the gate
-    decided on, and its record must match the state's fingerprint of it.
-    Raises increment.Unclear."""
-    body = contracts.pre_check_comment(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+    decided on, and its record must match the state's fingerprint of it. A
+    comment anyone else edited is not read (context/stored.py). Raises
+    increment.Unclear."""
+    body, edited = stored.read(gh, repo, number)
+    if edited:
+        raise increment.Unclear("edited")
     state = contracts.parse_state(contracts.comment_line(body, 1)) if body else None
     if not state or state["anchor"] != since:
         raise increment.Unclear("changed")
@@ -118,10 +122,18 @@ def stored_review(gh, repo, number, since):
     return state, earlier, body
 
 
-def plan_increment(gh, env, pr, files, merge_base, excludes, special, full_lines):
-    """The increment since env SINCE, classified like the whole diff, with
-    what the reviewer needs about the earlier review; raises increment.Unclear
-    when the run reviews in full instead."""
+def plan_increment(gh, env, pr, files, merge_base, excludes, special, full):
+    """The increment since env SINCE, classified like the whole diff (FULL,
+    the classification of the whole diff), with what the reviewer needs about
+    the earlier review; raises increment.Unclear when the run reviews in full
+    instead:
+    - a change since SINCE without a reviewable diff (no patch, a mode or type
+      change, a patch too large, a symlink or submodule, an image) that the
+      whole diff does not list the same way: a full review then applies the
+      rule for it ("unreviewable") - otherwise it would silently drop out of
+      the review,
+    - over the limits ("large"), counting every changed line of the increment
+      except the files left out by policy, the unreviewable ones included."""
     repo, number, since, head = env["REPO"], env["PR_NUMBER"], env["SINCE"], pr["head"]["sha"]
     if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
         raise increment.Unclear("rerun")
@@ -143,11 +155,20 @@ def plan_increment(gh, env, pr, files, merge_base, excludes, special, full_lines
                                               diff.MAX_PATCH_BYTES, special)
     except diff.Abort as reason:
         raise Abort(str(reason))
-    lines = classification["diff_lines"]
-    if classification["not_reviewed"] or lines > max_lines or lines * 100 > share * full_lines:
+    known = {u["path"] for u in full["unreviewable"]}
+    if (any(u["path"] not in known for u in classification["unreviewable"])
+            or any(name not in full["safe_assets"] for name in classification["safe_assets"])):
+        raise increment.Unclear("unreviewable")
+    lines = sum(int(r.get("changes") or 0) for r in records) - classification["excluded_lines"]
+    if classification["not_reviewed"] or lines > max_lines or lines * 100 > share * full["diff_lines"]:
         raise increment.Unclear("large")
+    # Every name the commits since SINCE touched (both names of a rename,
+    # removed files, what a merge brought in): an earlier finding counts as
+    # fixed only when what it is about changed (review/evaluate.py combine).
+    changed = sorted({n for r in head_files for n in increment.names(r) if n})
     return {"state": state, "earlier": earlier, "body": body, "classification": classification, "patch": patch,
-            "whole": whole, "description_changed": state["anchor_fingerprint"] != contracts.fingerprint(pr)}
+            "whole": whole, "changed": changed,
+            "description_changed": state["anchor_fingerprint"] != contracts.fingerprint(pr)}
 
 
 def write_previous(ctx_dir, ctx, since, earlier, body, state):
@@ -158,7 +179,7 @@ def write_previous(ctx_dir, ctx, since, earlier, body, state):
     findings = ["- id {} - {} - {}{} - {}".format(e["id"], e["severity"], e["path"], ":{}".format(e["line"]) if e["line"] else "",
                                                  e["title"]) for e in earlier]
     published = "\n".join(line for line in body.split("\n") if not line.startswith("<!-- gi-pre-check"))
-    if state["outcome"] not in contracts.CARRYABLE or state["head"] != since:
+    if state["outcome"] not in contracts.CARRYABLE:
         # A later run without a result replaced the comment: the text of the
         # anchor's review is gone, its findings are in the record.
         published = ("(Not available: a later run, on commit {}, ended without a result and replaced the comment. "
@@ -218,7 +239,7 @@ def collect(gh, env):
     # build on and the increment is known and within the limits; otherwise
     # the whole diff. diff.patch is what the reviewer must read in full.
     review = {"mode": "full", "since": "", "reason": env.get("FULL_REASON", ""), "record": "",
-              "description_changed": True, "lines": 0, "files": [], "whole": [], "earlier": 0}
+              "description_changed": True, "lines": 0, "files": [], "whole": [], "earlier": 0, "changed": []}
     if review["reason"] not in contracts.FULL_REASONS:
         review["reason"] = "unknown"
     for name in ("pr-diff.patch", "previous.md"):
@@ -227,7 +248,7 @@ def collect(gh, env):
     increment_class = None
     if SHA.match(env.get("SINCE", "")):
         try:
-            plan = plan_increment(gh, env, pr, files, merge_base, excludes, special, classification["diff_lines"])
+            plan = plan_increment(gh, env, pr, files, merge_base, excludes, special, classification)
         except increment.Unclear as code:
             review["reason"] = str(code) if str(code) in contracts.FULL_REASONS else "unknown"
         else:
@@ -235,7 +256,7 @@ def collect(gh, env):
                            "description_changed": plan["description_changed"],
                            "lines": plan["classification"]["diff_lines"], "files": plan["classification"]["reviewed"],
                            "whole": [w for w in plan["whole"] if w in plan["classification"]["reviewed"]],
-                           "earlier": len(plan["earlier"])})
+                           "earlier": len(plan["earlier"]), "changed": plan["changed"]})
             with open(os.path.join(ctx_dir, "pr-diff.patch"), "w", encoding="utf-8") as fh:
                 fh.write(patch)
             write_previous(ctx_dir, ctx, env["SINCE"], plan["earlier"], plan["body"], plan["state"])

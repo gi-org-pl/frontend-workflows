@@ -57,5 +57,5 @@ SCOPE = {
     "issues": ["gi-org-pl/mypolitics-app#206"], "figma": [], "docs": [], "repo_docs": ["AGENTS.md", "README.md"],
     "cut_sources": [], "unread_context": ["the linked document gi-org-pl/product/auth.md (it could not be read)"], "notes": [],
     "review": {"mode": "full", "since": "", "reason": "first", "record": "", "description_changed": True, "lines": 0,
-               "files": [], "whole": [], "earlier": 0},
+               "files": [], "whole": [], "earlier": 0, "changed": []},
 }

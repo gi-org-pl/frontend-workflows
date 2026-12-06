@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 
 import contracts  # noqa: E402
 import github  # noqa: E402
+import stored  # noqa: E402
 
 
 class Invalid(Exception):
@@ -149,13 +150,14 @@ def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
 MARKER = contracts.MARKER
 
 
-def stored_state(comments):
-    """The state line of the Pre-check comment (contracts.parse_state), from
-    the comment the workflow wrote (github-actions[bot], starting with the
-    marker); its second line, which only the workflow writes. None when there
-    is none."""
-    body = contracts.pre_check_comment(comments)
-    return contracts.parse_state(contracts.comment_line(body, 1)) if body else None
+def stored_state(gh, repo, number):
+    """(state, edited): the state line of the Pre-check comment
+    (contracts.parse_state) - its second line, which only the workflow
+    writes - read only while the workflow alone wrote and edited the comment
+    (context/stored.py); None when there is none or it was edited (EDITED
+    says which). Raises on an API failure."""
+    body, edited = stored.read(gh, repo, number)
+    return (contracts.parse_state(contracts.comment_line(body, 1)) if body else None), edited
 
 
 def incremental(gh, env):
@@ -188,9 +190,11 @@ def incremental(gh, env):
     if not re.match(r"^[0-9a-f]{40}$", head):
         return {"full": "unknown"}
     try:
-        state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+        state, edited = stored_state(gh, repo, number)
     except (github.GitHubError, KeyError, TypeError, AttributeError):
         return {"full": "unknown"}
+    if edited:
+        return {"full": "edited"}
     if not state:
         return {"full": "first"}
     if state["config"] == "none":
@@ -233,12 +237,12 @@ def carry_over(gh, env):
         pr = gh.api("repos/{}/pulls/{}".format(repo, number))
         if not env.get("HEAD_SHA") or pr["head"]["sha"] != env["HEAD_SHA"]:
             return None
-        state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+        state, _ = stored_state(gh, repo, number)
         if not state or state["outcome"] not in contracts.CARRYABLE:
             return None
         files = gh.api("repos/{}/pulls/{}/files?per_page=100".format(repo, number), paginate=True)
         modes = contracts.tree_modes(gh.api("repos/{}/git/trees/{}?recursive=1".format(repo, env["HEAD_SHA"])), files)
-    except (github.GitHubError, KeyError, TypeError):
+    except (github.GitHubError, KeyError, TypeError, AttributeError):
         return None
     patches = contracts.patches_fingerprint(files, pr.get("changed_files", ""), modes) if modes is not None else None
     fingerprint = contracts.fingerprint(pr)

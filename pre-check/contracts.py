@@ -409,9 +409,10 @@ def decode_record(line, expected):
         if inflater.unconsumed_tail:
             return None
         items = json.loads(data.decode("utf-8"))
-    except (ValueError, zlib.error, UnicodeDecodeError):
-        return None
-    if not validate(items, RECORD_SCHEMA) or not all(FINDING_ID.match(i["id"]) for i in items):
+        if not validate(items, RECORD_SCHEMA) or not all(FINDING_ID.match(i["id"]) for i in items):
+            return None
+    except (ValueError, zlib.error, UnicodeDecodeError, RecursionError):
+        # RecursionError: deeply nested JSON, in the parser or the validator.
         return None
     return items
 
@@ -431,6 +432,8 @@ FULL_REASONS = {
     "base": "the changes the base branch brought in could not be told apart from those of the pull request",
     "changed": "the earlier review changed after this run started",
     "unknown": "the earlier review or the changes since it could not be read",
+    "unreviewable": "some changes since the earlier review have no reviewable diff",
+    "edited": "the Pre-check comment was edited by someone other than the workflow, so nothing stored in it is trusted",
 }
 
 

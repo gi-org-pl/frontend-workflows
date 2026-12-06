@@ -18,23 +18,37 @@ case "$args" in
     if [ -n "${FAKE_HEAD_AFTER_LABEL:-}" ] && grep -q "issues/1/labels -f" "$FAKE_LOG"; then head=$FAKE_HEAD_AFTER_LABEL; fi
     jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" --argjson d "${FAKE_DRAFT:-false}" \
       --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b, repo: {full_name: "gi-org-pl/x"}}, draft: $d, body: $body, changed_files: $n}' ;;
-  # The third line of the Pre-check comment: the record of its findings.
-  *"issues/1/comments?per_page=100"*'split("\n")[2]'*) echo "${FAKE_RECORD:-}" ;;
-  # The second line of the Pre-check comment, from FAKE_STORED: "head outcome
-  # fingerprint base [merge_base patches config reviewed [findings [anchor]]]";
-  # a findings fingerprint comes with the anchor fields (anchor: the head by
-  # default).
-  *"issues/1/comments?per_page=100"*"split("*)
+  # The comments, as context/stored.py reads them: the Pre-check comment is
+  # FAKE_COMMENT, or a stand-in, with the state line from FAKE_STORED ("head
+  # outcome fingerprint base [merge_base patches config reviewed [findings
+  # [anchor]]]"; a findings fingerprint comes with the anchor fields, the
+  # anchor being the head by default) and FAKE_RECORD as its third line.
+  "api --paginate repos/gi-org-pl/x/issues/1/comments?per_page=100")
+    state=""
     if [ -n "${FAKE_STORED:-}" ]; then
       read -r h o f b m p c r x a <<< "$FAKE_STORED"
       anchor=""
       if [ -n "$x" ] && [ "$x" != none ]; then anchor=" anchor=${a:-$h} anchor_merge_base=$m anchor_config=$c anchor_fingerprint=$f"; fi
-      echo "<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r}${x:+ findings=$x}$anchor -->"
+      state="<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r}${x:+ findings=$x}$anchor -->"
+    fi
+    if [ -n "${FAKE_COMMENT:-}" ]; then
+      body=$(printf '%s\n' "$FAKE_COMMENT" | awk -v s="$state" 'NR == 2 && s != "" && /^<!-- gi-pre-check-state / { print s; next } { print }')
+    elif [ -n "$state" ]; then
+      body=$(printf '%s\n%s\n%s## Pre-check: stored\n' "<!-- gi-pre-check -->" "$state" "${FAKE_RECORD:+$FAKE_RECORD
+}")
     else
-      echo ""
+      body=""
+    fi
+    if [ -n "$body" ]; then
+      jq -n --arg body "$body" '[{id: 42, node_id: "IC_1", user: {login: "github-actions[bot]"}, body: $body}]'
+    else
+      echo '[]'
     fi ;;
+  # Its edit history: the workflow's own edits unless FAKE_EDITS says else.
+  *"api graphql"*"userContentEdits"*)
+    editor=${FAKE_EDITOR:-'{"__typename":"Bot","login":"github-actions"}'}
+    echo "{\"data\":{\"node\":{\"author\":{\"__typename\":\"Bot\",\"login\":\"github-actions\"},\"lastEditedAt\":\"2026-10-21T10:00:00Z\",\"editor\":$editor,\"userContentEdits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"deletedAt\":null,\"editor\":$editor}]}}}}" ;;
   *"issues/1/comments?per_page=100"*"| .id") echo "${FAKE_COMMENT_ID:-}" ;;
-  *"issues/comments/"*"--jq .body"*) printf '%s\n' "${FAKE_COMMENT:-}" ;;
   *"compare/"*"merge_base_commit"*) echo "${FAKE_MERGE_BASE-$MB}" ;;
   *"pulls/1/files?per_page=100"*) cat "${FAKE_FILES:-$FILES}" ;;
   *"git/trees/"*"recursive=1"*) cat "${FAKE_TREE:-$TREE}" ;;
@@ -109,7 +123,7 @@ cat > "$T/scope.json" << EOF
  "max_diff_lines":3000,"unlisted":0,"truncated":false,"not_reviewed":[],"excluded":[],"excluded_lines":0,"safe_assets":[],
  "unreviewable":[],"human_paths":[],"workflow_changes":[],"renamed":[],"issues":[],"figma":[],"docs":[],
  "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]},
- "review":{"mode":"full","since":"","reason":"first","record":"","description_changed":true,"lines":0,"files":[],"whole":[],"earlier":0}}
+ "review":{"mode":"full","since":"","reason":"first","record":"","description_changed":true,"lines":0,"files":[],"whole":[],"earlier":0,"changed":[]}}
 EOF
 report() { RESULT_FILE="$T/result.json" SCOPE_FILE="$T/scope.json" COVERAGE=full bash "$HERE/report.sh" report; }
 
@@ -310,7 +324,9 @@ check "carry: \"Re-run failed jobs\" of a carried-over result does not pass agai
 grep -q 'Use "Re-run all jobs"' "$T/out" || { echo "FAIL re-run hint"; failures=$((failures + 1)); }
 [ ! -e "$FAKE_POSTED" ] || { echo "FAIL a re-run carried over"; failures=$((failures + 1)); }
 check "carry: a mode changed at the head after the gate is not carried over" 1 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_TREE="$EXEC_TREE"
-check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_COMMENT_ID=""
+check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_FAIL="api --paginate repos/gi-org-pl/x/issues/1/comments?per_page=100"
+check "carry: a Pre-check comment someone else edited is not carried over" 1 carry clean FAKE_EDITOR='{"__typename":"User","login":"writer"}'
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL carried an edited comment"; failures=$((failures + 1)); }
 check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYSE=skipped EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" bash "$HERE/report.sh" publish
 
 # Incremental review: the result of the changes since OLD_HEAD is combined
@@ -320,7 +336,7 @@ check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYS
 echo '{"complete": true, "findings": [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT", "title": "old bug", "body": "b", "inline": false}]}' > "$T/earlier-evaluation.json"
 read -r RECORD_HASH RECORD_PAYLOAD < <(python3 "$HERE/contracts.py" record "$T/earlier-evaluation.json" | tr -d '\r')
 RECORD_LINE="<!-- gi-pre-check-findings $RECORD_PAYLOAD -->"
-jq --arg since "$OLD_HEAD" --arg record "$RECORD_HASH" '.review = {mode: "incremental", since: $since, reason: "", record: $record, description_changed: false, lines: 3, files: ["src/a.ts"], whole: [], earlier: 1}' "$T/scope.json" > "$T/inc-scope.json"
+jq --arg since "$OLD_HEAD" --arg record "$RECORD_HASH" '.review = {mode: "incremental", since: $since, reason: "", record: $record, description_changed: false, lines: 3, files: ["src/a.ts"], whole: [], earlier: 1, changed: ["src/a.ts"]}' "$T/scope.json" > "$T/inc-scope.json"
 incremental() { # env assignments
   env FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" FAKE_RECORD="$RECORD_LINE" EVENT_TIME=2026-10-21T10:00:00Z "$@" \
     bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/inc-scope.json' COVERAGE=full bash '$HERE/report.sh' report"
@@ -354,7 +370,8 @@ STORED_WITH_RECORD=$(printf '%s\n' "$STORED_COMMENT" | sed "2a\\
 $RECORD_LINE")
 check "carry: the record of the findings goes with the carried-over result" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
   FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" bash "$HERE/report.sh" carry
-posted_has "reviewed=$OLD_HEAD findings=$RECORD_HASH anchor=$OLD_HEAD anchor_merge_base=$MB anchor_config=$CONFIG anchor_fingerprint=$FP -->" || { echo "FAIL carried findings fingerprint"; failures=$((failures + 1)); }
+# Re-anchored to the carried head.
+posted_has "reviewed=$OLD_HEAD findings=$RECORD_HASH anchor=$HEAD_SHA anchor_merge_base=$MB anchor_config=$CONFIG anchor_fingerprint=$FP -->" || { echo "FAIL carried findings fingerprint"; failures=$((failures + 1)); }
 [ "$(sed -n 3p "$FAKE_POSTED")" = "$RECORD_LINE" ] || { echo "FAIL carried record line"; failures=$((failures + 1)); }
 [ "$(grep -c "gi-pre-check-findings" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two records"; failures=$((failures + 1)); }
 check "carry: a record that does not match is dropped" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
@@ -391,6 +408,25 @@ check "no result: a carry-over of it is refused" 1 env EVENT_TIME=2026-10-21T10:
 mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
 check "no result: the next incremental review builds on the kept anchor" 0 incremental FAKE_STORED="$HEAD_SHA invalid $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH $OLD_HEAD"
 posted_has "outcome=clean .* anchor=$HEAD_SHA " || { echo "FAIL review after a kept anchor"; failures=$((failures + 1)); }
+
+# A Pre-check comment someone else edited is not trusted (context/stored.py):
+# a writer could forge a passing outcome, an anchor or an empty record there.
+WRITER='{"__typename":"User","login":"writer"}'
+check "edited: a forged stored outcome never passes a review event" 1 recheck FAKE_EDITOR="$WRITER" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "edited: the same comment from the workflow alone passes" 0 recheck FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "edited: an unknown editor counts as edited" 1 recheck FAKE_EDITOR=null FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "edited: an incremental review on an edited comment publishes nothing" 1 incremental FAKE_EDITOR="$WRITER"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published on an edited comment"; failures=$((failures + 1)); }
+check "edited: a run without a result keeps no anchor from it, and retires it" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_COMMENT_ID=42 FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" FAKE_RECORD="$RECORD_LINE" REASON=failed bash "$HERE/report.sh" error
+posted_has "findings=none -->" || { echo "FAIL anchor kept from an edited comment"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL edited comment not retired"; failures=$((failures + 1)); }
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL no new comment after retiring"; failures=$((failures + 1)); }
+mk_result '[]'
+check "edited: a new result goes into a new comment" 0 env FAKE_COMMENT_ID=42 FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL result written into an edited comment"; failures=$((failures + 1)); }
+check "edited: the workflow's own comment is updated in place" 0 env FAKE_COMMENT_ID=42 FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+if grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL a trusted comment was replaced"; failures=$((failures + 1)); fi
 
 # The inline threads of fixed findings: only the workflow's own threads of a
 # finding in the fixed set that nobody else replied to (review/resolve.py, run

@@ -580,7 +580,7 @@ def stored_comment(findings=EARLIER, head=SINCE, merge_base=OLD_MB, fingerprint=
                  merge_base, "9" * 64, fingerprint)
     text = (["## Pre-check: ❌ changes needed · 1 blocking finding", "", "Earlier summary."] if outcome == "changes" else
             ["## Pre-check: ❌ not finished · the reviewer did not complete", "", "Nothing was decided."])
-    return {"user": {"login": "github-actions[bot]"},
+    return {"user": {"login": "github-actions[bot]"}, "node_id": "IC_1",
             "body": "\n".join([contracts.MARKER, state, contracts.RECORD_PREFIX + payload + " -->"] + text)}
 
 
@@ -647,6 +647,49 @@ class CollectIncrementalTest(unittest.TestCase):
         scope, texts = self.collect(routes)
         self.assertEqual((scope["review"]["mode"], scope["review"]["files"]), ("incremental", ["src/a.ts"]))
         self.assertNotIn("src/c.ts", texts["diff.patch"])
+
+    def test_a_change_without_a_reviewable_diff_is_never_dropped(self):
+        # Regression of the security review: a rewrite of src/b.ts whose patch
+        # since the reviewed commit is over the patch cap (150 KB) while its
+        # patch in the whole diff is small. Before, the increment classified
+        # b.ts as unreviewable, the scope (built from the whole diff) did not
+        # list it, and the review covered src/a.ts only - possibly "clean".
+        huge = "@@ -1 +1,9000 @@\n" + "+x = 1\n" * 30000
+        for b in (g("src/b.ts", huge, changes=2), g("src/b.ts", None, changes=2), g("src/b.ts", OWN, status="changed")):
+            scope, texts = self.collect(self.routes(head_files=[g("src/a.ts", OWN), b]))
+            self.assertEqual((scope["review"]["mode"], scope["review"]["reason"]), ("full", "unreviewable"), b["status"])
+            self.assertIn("src/b.ts", texts["diff.patch"])
+            self.assertEqual(scope["reviewed"], ["src/a.ts", "src/b.ts"])
+
+    def test_a_change_the_whole_diff_lists_the_same_way_stays_incremental(self):
+        # logo.png is an image in the whole diff and in the increment: listed
+        # either way, and its changed lines count towards the limits.
+        routes = self.routes(head_files=[g("src/a.ts", OWN), g("logo.png", None, changes=3, status="modified")])
+        routes["repos/gi-org-pl/app/pulls/1/files*"].append(g("logo.png", None, changes=3))
+        routes["repos/gi-org-pl/app/pulls/1"]["changed_files"] = 3
+        scope, _ = self.collect(routes)
+        self.assertEqual((scope["review"]["mode"], scope["review"]["lines"]), ("incremental", 1))
+        # 1 reviewed + 3 skipped lines: over 30 % of the 10 lines of the whole diff.
+        scope, _ = self.collect(routes, INCREMENTAL_MAX_SHARE="30")
+        self.assertEqual(scope["review"]["reason"], "large")
+
+    def test_the_names_the_commits_since_touched_are_recorded(self):
+        head_files = [g("src/a.ts", OWN), g("src/new.ts", OWN, status="renamed", old="src/old.ts"),
+                      g("src/gone.ts", "@@ -1 +0,0 @@\n-x", status="removed")]
+        scope, _ = self.collect(self.routes(head_files=head_files), INCREMENTAL_MAX_SHARE="100")
+        self.assertEqual(scope["review"]["changed"], ["src/a.ts", "src/gone.ts", "src/new.ts", "src/old.ts"])
+        self.assertEqual(self.collect(self.routes(head_files=[], status="identical"))[0]["review"]["changed"], [])
+
+    def test_an_edited_comment_is_not_built_on(self):
+        routes = self.routes()
+        routes["graphql edits"] = fakes.edits({"__typename": "User", "login": "writer"})
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "edited")
+
+    def test_a_carried_over_comment_still_gives_its_text(self):
+        # Re-anchored to the carried head: the comment is that of the review.
+        scope, texts = self.collect(self.routes(comments=[stored_comment(head=SINCE, anchor=SINCE)]))
+        self.assertIn("Earlier summary.", texts["previous.md"])
+        self.assertNotIn("Not available", texts["previous.md"])
 
     def test_a_run_without_a_result_keeps_the_last_complete_review(self):
         # The comment is now that of a run on another commit that did not

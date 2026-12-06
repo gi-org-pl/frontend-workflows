@@ -9,7 +9,7 @@ import unittest
 import unittest.mock
 
 import fakes
-from fakes import FakeGitHub, GitHubError
+from fakes import WORKFLOW, FakeGitHub, GitHubError, edits
 
 sys.path.insert(0, fakes.ROOT)
 import gate  # noqa: E402
@@ -157,7 +157,8 @@ def state_line(patches, fingerprint, config, outcome="clean", head=OLD_HEAD, rev
 
 
 def comment(line, login="github-actions[bot]"):
-    return {"user": {"login": login}, "body": "<!-- gi-pre-check -->\n" + line + "\n## Pre-check: ✅ clean · no findings"}
+    return {"user": {"login": login}, "node_id": "IC_1",
+            "body": "<!-- gi-pre-check -->\n" + line + "\n## Pre-check: ✅ clean · no findings"}
 
 
 class CarryOverTest(unittest.TestCase):
@@ -462,6 +463,14 @@ class RecordTest(unittest.TestCase):
         self.assertIsNone(stored(b"[" + b" " * 300000 + b"]"))   # inflates beyond the limit
         self.assertIsNone(gate.contracts.encode_record([dict(EARLIER[0], id="x")]))
 
+    def test_a_deeply_nested_record_is_not_read(self):
+        import base64
+        import zlib
+        for data in (b"[" * 60000 + b"]" * 60000, b"[" * 900 + b"{}" + b"]" * 900):
+            payload = base64.b64encode(zlib.compress(data, 9)).decode()
+            self.assertLessEqual(len(payload), gate.contracts.MAX_RECORD)
+            self.assertIsNone(gate.contracts.decode_record(record_line(payload), gate.contracts.record_fingerprint(payload)))
+
     def test_a_record_too_long_to_store_is_not_written(self):
         import random
         rng = random.Random(1)
@@ -582,6 +591,25 @@ class IncrementalTest(unittest.TestCase):
         github = self.gh()
         github.routes["repos/gi-org-pl/app/issues/7/comments?per_page=100"] = GitHubError("down")
         self.assertEqual(self.decide(github)[1], {"full": "unknown"})
+
+    def test_a_comment_someone_else_edited_is_not_built_on(self):
+        # A writer could forge an anchor or an empty record there.
+        writer = {"__typename": "User", "login": "writer"}
+        for history in (edits(writer), edits(WORKFLOW, writer), edits(None), edits(WORKFLOW, deleted=True)):
+            github = self.gh()
+            github.routes["graphql edits"] = history
+            verdict, outputs, reason = self.decide(github)
+            self.assertEqual((verdict, outputs), ("run", {"full": "edited"}), history)
+            self.assertIn("edited by someone other than the workflow", reason)
+        github = self.gh()
+        github.routes["graphql edits"] = GitHubError("down")
+        self.assertEqual(self.decide(github)[1], {"full": "unknown"})
+
+    def test_an_edited_comment_is_never_carried_over(self):
+        carry = CarryOverTest()
+        github = carry.gh()
+        github.routes["graphql edits"] = edits({"__typename": "User", "login": "writer"})
+        self.assertEqual(self.decide(github)[:2], ("run", {"full": "edited"}))
 
     def test_a_carry_over_comes_first(self):
         # A byte-identical head is carried over without any review.

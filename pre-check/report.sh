@@ -52,6 +52,7 @@ set -euo pipefail
 MODE="${1:?usage: report.sh publish|start|notchecked|queue|report|error}"
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONTRACTS="$HERE/contracts.py"
+STORED="$HERE/context/stored.py"
 MARKER="<!-- gi-pre-check -->"
 # The second line of the Pre-check comment records which event it answers.
 STATE="gi-pre-check-state"
@@ -139,8 +140,8 @@ human_passes() { # after human_gate: the annotation, and whether "human" passes
 # write; see contracts.parse_state), or nothing for a comment without one.
 stored_state() {
   local line
-  line=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | split(\"\\n\")[1] // \"\"" | sed -n 1p) || return 1
+  # Only from a comment the workflow alone wrote and edited (context/stored.py).
+  line=$(python3 "$STORED" "$REPO" "$PR_NUMBER" line 1) || return 1
   # Without the carriage returns a Python on Windows prints.
   python3 "$CONTRACTS" state "$line" | tr -d '\r'
 }
@@ -148,8 +149,7 @@ stored_state() {
 # The third line of the Pre-check comment: the record of the findings of a
 # complete review (contracts.py, RECORD_RE), or nothing.
 stored_record() {
-  gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | split(\"\\n\")[2] // \"\"" | sed -n 1p | tr -d '\r'
+  python3 "$STORED" "$REPO" "$PR_NUMBER" line 2 | tr -d '\r'
 }
 
 # The event time recorded in the Pre-check comment ("" when there is none).
@@ -287,6 +287,16 @@ upsert_comment() {
     file="$stamped"
   fi
   id=$(comment_id) || id=""
+  # A Pre-check comment someone else edited is never trusted again
+  # (context/stored.py): it is retired - its marker replaced, its history kept
+  # - and a new one takes its place, so that later runs can trust theirs.
+  if [ -n "$id" ] && { python3 "$STORED" "$REPO" "$PR_NUMBER" check; [ $? = 3 ]; }; then
+    retired=$(mktemp)
+    printf '%s\n%s\n' "<!-- gi-pre-check-retired -->" "This Pre-check comment was edited by someone other than the workflow, so the pre-check no longer reads it. The current result is in a newer comment." > "$retired"
+    gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$retired" > /dev/null || true
+    echo "::warning title=Pre-check::The Pre-check comment was edited by someone other than the workflow; it is retired and a new one is written."
+    id=""
+  fi
   if [ -n "$id" ]; then
     gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$file" > /dev/null
     echo "Updated the Pre-check comment."
@@ -500,8 +510,8 @@ carry)
     exit 1
   fi
   # The stored result as it is now: still the one the gate compared with.
-  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED stored_findings stored_anchor \
-    stored_anchor_merge_base stored_anchor_config stored_anchor_fingerprint < <(stored_state || true) || true
+  read -r stored_head stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED stored_findings stored_anchor \
+    _ stored_anchor_config _ < <(stored_state || true) || true
   if [ "${stored_patches:-}" != "$PATCHES" ] || [ "${stored_fingerprint:-}" != "$FINGERPRINT" ] \
     || [ "${stored_config:-}" != "$CONFIG" ] || ! [[ "${REVIEWED:-}" =~ ^[0-9a-f]{40}$ ]] \
     || ! python3 "$CONTRACTS" carryable "${stored_outcome:-none}"; then
@@ -515,7 +525,7 @@ carry)
   MERGE_BASE=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA?per_page=1" --jq .merge_base_commit.sha) || MERGE_BASE=""
   [[ "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] || MERGE_BASE=""
   out=$(mktemp -d)
-  if ! id=$(comment_id) || [ -z "$id" ] || ! gh api "repos/$REPO/issues/comments/$id" --jq .body > "$out/stored.md"; then
+  if ! python3 "$STORED" "$REPO" "$PR_NUMBER" body > "$out/stored.md" || [ ! -s "$out/stored.md" ]; then
     echo "::error title=Pre-check::Could not read the Pre-check comment, so nothing is carried over. Use \"Re-run all jobs\" to review it."
     exit 1
   fi
@@ -525,8 +535,14 @@ carry)
   # next run reviews in full).
   record_line=$(sed -n 3p "$out/stored.md" | tr -d '\r')
   if python3 "$CONTRACTS" earlier "$record_line" "${stored_findings:-none}" "$out/earlier.json"; then
-    FINDINGS=$stored_findings ANCHOR=${stored_anchor:-} ANCHOR_MERGE_BASE=${stored_anchor_merge_base:-}
-    ANCHOR_CONFIG=${stored_anchor_config:-} ANCHOR_FINGERPRINT=${stored_anchor_fingerprint:-}
+    # Re-anchored to this head: its patches, description and settings are
+    # those the anchor was reviewed with, so the next increment starts here,
+    # from this head's merge base. Kept only when the stored result is its own
+    # anchor (a complete review, or one carried over before).
+    if [ "${stored_anchor:-}" = "${stored_head:-}" ]; then
+      FINDINGS=$stored_findings ANCHOR=$HEAD_SHA ANCHOR_MERGE_BASE=$MERGE_BASE
+      ANCHOR_CONFIG=${stored_anchor_config:-} ANCHOR_FINGERPRINT=$FINGERPRINT
+    fi
     RECORD=${record_line#<!-- gi-pre-check-findings }
     RECORD=${RECORD% -->}
   fi

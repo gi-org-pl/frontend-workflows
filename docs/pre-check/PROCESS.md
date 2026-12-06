@@ -466,7 +466,8 @@ With `pull_request_review` (submitted, dismissed, edited) among the caller's eve
   fork's read-only token is enough.
 - The review job reads the outcome the Pre-check comment stores for the head: its hidden state line, written by the
   workflow as `github-actions[bot]`, names the head and base commits, the outcome and the fingerprint of the
-  description and draft state. Nothing from the review body is read.
+  description and draft state. Nothing from the review body is read. A Pre-check comment that anyone but the workflow
+  edited is not read, and the run fails (see [Incremental review](#incremental-review)).
 - It passes only when the event is for the current head of the pull request, the stored result is for that head and
   its diff (the same base, the same merge base or byte-identical patches, as for publishing), and the description
   outside the screenshots section and the draft state are unchanged since. A stored "needs a person" passes as
@@ -573,8 +574,13 @@ the same:
   only moved with a merge of the base branch, and would need every patch stored; the diff from the reviewed commit to
   the head alone would include everything a merge of the base branch brought in.
 - **The limits.** The increment goes through the same classification as the whole diff (exclusions, files without a
-  diff, the cap). Over `incremental_max_lines` changed lines, or over `incremental_max_share` per cent of the changed
-  lines of the whole diff, the run reviews in full: a large rework is reviewed as a whole.
+  diff, the cap). A change since the reviewed commit without a reviewable diff - no patch, a mode or type change, a
+  patch over the 150 KB cap, a symlink or submodule, an image - that the whole diff does not list the same way makes
+  the run review in full ("unreviewable"), where the usual rule for it applies; otherwise such a change would drop out
+  of the review (a rewrite whose patch since the reviewed commit is over the cap while its patch in the whole diff is
+  not). Over `incremental_max_lines` changed lines, or over `incremental_max_share` per cent of the changed lines of
+  the whole diff, the run reviews in full: a large rework is reviewed as a whole. Every changed line of the increment
+  counts, the files without a reviewable diff included; only the files left out by policy do not.
 - **What the reviewer gets.** `diff.patch` - the file it must read in full, as measured - holds only the increment.
   `pr-diff.patch` holds the whole diff of the pull request as context, and `previous.md` the earlier review: its
   findings with their ids, and its comment as published, both as quoted data. The reviewer judges the new changes with
@@ -587,8 +593,13 @@ the same:
   - an earlier finding stays in the result unless the reviewer reports it fixed and does not give it again; one it
     does not mention at all is carried forward with a fixed text and without a link to a line (its line numbers are
     those of an older commit),
+  - "fixed" counts only when what the finding is about changed since the reviewed commit: its file is among the names
+    the commits since touched (both names of a rename, removed files, what a merge brought in; `review.changed` in the
+    scope), or, for a finding about the description (`path: "pr.md"`), the description changed. Otherwise the finding
+    stays, whatever the reviewer says - a description-only edit never drops a finding about code,
   - an earlier blocking finding stays blocking, whatever severity it is given now,
-  - the new findings count as in a full review; an id that is not one of the earlier findings counts for nothing,
+  - the new findings count as in a full review; an id that is not one of the earlier findings counts for nothing, and
+    a new finding at the place and with the title of an earlier one (the same fingerprint) is that earlier finding,
   - the rules of the scope apply to the whole pull request as before: CI or dependency changes, a cut diff, a diff the
     reviewer did not read in full - all still need a person.
 
@@ -598,7 +609,17 @@ the same:
   severity, file, line, side and title of each finding of its result - compressed and base64-encoded, so that nothing
   in it can end the HTML comment - and its fingerprint in the state line (`findings=`). The display cap of the comment
   leaves room for it within GitHub's limit; a record over 10 000 characters is not stored, and the next run reviews in
-  full. A carried-over result keeps its record.
+  full. A carried-over result keeps its record and is re-anchored to the carried head (its merge base and
+  description): its patches, description and settings are those the record was reviewed with, so the next increment
+  starts there.
+- **Only a comment the workflow alone wrote and edited counts** (`context/stored.py`). Anyone with write access can
+  edit a comment, also the workflow's, and could forge an outcome, an anchor or an empty record. So the gate, the
+  collector and the review job (for a carry-over, an incremental review, a run without a result and a review event)
+  read the Pre-check comment only when every entry of its edit history (GraphQL `userContentEdits`, the created version
+  included) has the workflow as its editor - the Bot `github-actions`, which is how the workflow's own in-place updates
+  appear (checked on mypolitics-app) - and no entry was deleted. Otherwise nothing in it is trusted: a full review, no
+  carry-over, no anchor kept, and a review event does not pass; the review job retires that comment (its marker
+  replaced, its history kept) and writes a new one, so later runs can trust theirs again.
 - **Before publishing**, the review job reads the stored state and the record again and publishes only while they are
   still the ones the review was built on (the same anchor commit, the same record); otherwise the run publishes
   nothing and fails as superseded. Every check of a publication applies as well: the head, the diff, the description
@@ -629,7 +650,9 @@ the same:
   who replied, or the reviewer, resolves it. No thread of a person, of another bot or of a finding still open is
   touched. It uses the review job's token with `pull-requests: write`, which the job already has for the inline
   comments (GitHub's `resolveReviewThread` mutation needs nothing more): no new permission for callers. Resolving is a
-  convenience; a failure is a warning and never changes the check.
+  convenience; a failure is a warning and never changes the check. The set it works from is the "fixed" set above, so
+  a thread is never resolved for a finding whose file did not change. It never runs for a pull request from a fork:
+  those are not pre-checked, so they get no incremental review.
 
 ## Approval
 
@@ -701,8 +724,10 @@ Three kinds of actors matter:
   and the event time the Pre-check comment answers. A superseded run publishes nothing and fails.
 - **A carry-over trusts only the workflow's own state.** The fingerprints come from the second line of the comment
   written as `github-actions[bot]` - the same source review events already trust - and must match the pull request as
-  the gate and again the publisher read it. Anyone who could edit that line can also edit the caller workflow
-  (actor 1 above); nothing a pull request author writes in the diff or the description can produce a match.
+  the gate and again the publisher read it. Nothing a pull request author writes in the diff or the description can
+  produce a match. A comment edited by anyone but the workflow is not read at all (see [Incremental
+  review](#incremental-review)), so a writer cannot forge a stored outcome, an anchor or a record by editing it. The
+  workflow's account is shared by every workflow of the repository, though: see the caller requirement below.
 - **An incremental review builds only on the workflow's own record.** The commit it builds on, the review settings and
   the earlier findings come from the second and third lines of the same comment, the record bound to the state line by
   its fingerprint; the gate, the collector and the publisher each read them again, and the publisher publishes only
@@ -730,6 +755,16 @@ Evidence from `anthropics/claude-code-action` at the pinned commit (v1.0.254): i
 `--permission-mode` in this mode; it hands the remaining `claude_args` to the CLI; with `github_token` given it uses
 that token and asks for no OIDC token, and it removes the OIDC request variables from the CLI's environment. It writes
 `enableAllProjectMcpServers: true` into the user settings, which `--strict-mcp-config` overrides.
+
+### What a calling repository must not do
+
+The Pre-check comment is recognised by its author, `github-actions[bot]`, and its first line, `<!-- gi-pre-check -->`.
+Every workflow of the repository posts as that same account. So **no other workflow of a calling repository may post
+or edit pull request comments as `github-actions[bot]` with text a pull request controls** (its title, description,
+branch name, files or comments): such a workflow could post a comment that starts with the marker before the
+pre-check's first one, with a forged state line, and the pre-check would take it as its own. Workflows that post fixed
+texts or texts of their own making are fine. Check this when a workflow that comments on pull requests is added to a
+caller's repository; the screenshots workflow of this repository edits only the description, between its own markers.
 
 ### What an organisation owner sets
 
@@ -796,6 +831,7 @@ pre-check/
     collect.py                  collects the context from the API, writes scope.json
     increment.py                the pull request's own changes since the reviewed commit
     github.py                   the only way to GitHub (gh api); replaced by fixtures in tests
+    stored.py                   the Pre-check comment, only while the workflow alone wrote and edited it
     diff.py                     classifies the changed files and builds diff.patch
     documents.py                issues, linked documents, the repository guide, quoted data
     clean-checkout.sh           removes links and agent configuration from the checkout

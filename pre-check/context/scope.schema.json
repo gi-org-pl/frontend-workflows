@@ -67,20 +67,21 @@
     "unread_context": { "type": "array", "items": { "type": "string" } },
     "notes": { "type": "array", "items": { "type": "string" } },
     "review": {
-      "$comment": "What this run reviewed: the whole pull request, or (incremental) only its changes since the commit of the stored result, with the fingerprint of the record of its findings. reason: why a full review (a code of contracts.FULL_REASONS), empty for an incremental one.",
+      "$comment": "What this run reviewed: the whole pull request, or (incremental) only its changes since the commit of the stored result, with the fingerprint of the record of its findings, and every file name the commits since it changed (changed). reason: why a full review (a code of contracts.FULL_REASONS), empty for an incremental one.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "since", "reason", "record", "description_changed", "lines", "files", "whole", "earlier"],
+      "required": ["mode", "since", "reason", "record", "description_changed", "lines", "files", "whole", "earlier", "changed"],
       "properties": {
         "mode": { "type": "string", "enum": ["full", "incremental"] },
         "since": { "type": "string", "maxLength": 40 },
-        "reason": { "type": "string", "enum": ["", "first", "incomplete", "older", "settings", "rerun", "off", "rebased", "large", "base", "changed", "unknown"] },
+        "reason": { "type": "string", "enum": ["", "first", "incomplete", "older", "settings", "rerun", "off", "rebased", "large", "base", "changed", "unknown", "unreviewable", "edited"] },
         "record": { "type": "string", "maxLength": 64 },
         "description_changed": { "type": "boolean" },
         "lines": { "type": "integer", "minimum": 0 },
         "files": { "type": "array", "items": { "type": "string" } },
         "whole": { "type": "array", "items": { "type": "string" } },
-        "earlier": { "type": "integer", "minimum": 0 }
+        "earlier": { "type": "integer", "minimum": 0 },
+        "changed": { "type": "array", "items": { "type": "string" } }
       }
     }
   }

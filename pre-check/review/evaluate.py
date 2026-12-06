@@ -107,9 +107,25 @@ def fingerprint(f):
 CARRIED_BODY = ("Carried forward from an earlier review: the review of the changes since `{}` did not report it as "
                 "fixed, so it still counts. Its details are in that earlier review (the history of this comment) and in "
                 "its inline comment, if it had one.")
+UNCHANGED_BODY = ("Carried forward from an earlier review: the review of the changes since `{}` reported it as fixed, "
+                  "but nothing it is about changed since then, so it still counts. Its details are in that earlier "
+                  "review (the history of this comment) and in its inline comment, if it had one.")
+# Where a finding about the pull request's description points (REVIEWER.md).
+DESCRIPTION_PATHS = ("", "pr.md", ".pre-check-context/pr.md")
 
 
-def combine(findings, earlier, statuses, since):
+def may_be_fixed(finding, changed, description_changed):
+    """Whether an earlier finding can have been fixed since: the file it is
+    about changed since the reviewed commit (CHANGED, every name the commits
+    since touched), or it is about the description and the description
+    changed. Otherwise the reviewer's "fixed" does not count - a description
+    edit alone, or a change elsewhere, never drops a finding about code."""
+    if finding["path"] in DESCRIPTION_PATHS:
+        return description_changed
+    return finding["path"] in changed
+
+
+def combine(findings, earlier, statuses, since, changed=(), description_changed=False):
     """The findings of an incremental review together with the EARLIER ones
     (the record of the review it builds on): (findings, fixed).
 
@@ -117,9 +133,12 @@ def combine(findings, earlier, statuses, since):
       that finding, still open: it keeps the earlier id - so its inline
       comment is not posted again - and an earlier blocking finding stays
       blocking whatever severity it is given now.
+    - A new finding at the same place with the same title as an earlier one
+      (the same fingerprint) is that finding too: no second id.
     - An earlier finding the reviewer reports as fixed (`earlier_findings`,
-      status "fixed") and does not give again is fixed: it is left out and
-      listed as fixed.
+      status "fixed") and does not give again is fixed - left out and listed
+      as fixed - only when what it is about changed since (may_be_fixed);
+      otherwise it is carried forward, whatever the reviewer says.
     - Any other earlier finding - one the reviewer reports open, or does not
       mention at all - is carried forward as it was, with a fixed text.
     An id that is not one of the earlier findings counts for nothing."""
@@ -129,6 +148,8 @@ def combine(findings, earlier, statuses, since):
     for f in findings:
         f = dict(f)
         ref = f.pop("earlier_id", None)
+        if ref not in known and fingerprint(f) in known:
+            ref = fingerprint(f)
         if ref in known:
             given.add(ref)
             f["id"] = ref
@@ -141,11 +162,13 @@ def combine(findings, earlier, statuses, since):
     for e in earlier:
         if e["id"] in given:
             continue
-        if e["id"] in claimed:
+        honoured = may_be_fixed(e, set(changed), description_changed)
+        if e["id"] in claimed and honoured:
             fixed.append(e)
             continue
+        body = (UNCHANGED_BODY if e["id"] in claimed else CARRIED_BODY).format(since[:7])
         carried = {"id": e["id"], "severity": e["severity"], "path": e["path"], "side": e["side"], "title": e["title"],
-                   "body": CARRIED_BODY.format(since[:7]), "inline": False, "carried": True}
+                   "body": body, "inline": False, "carried": True}
         if e["line"]:
             carried["line"] = e["line"]
         combined.append(carried)
@@ -176,7 +199,8 @@ def evaluate(result, scope, coverage, result_schema, scope_schema, earlier=None)
         if earlier is None or not contracts.validate(earlier, contracts.RECORD_SCHEMA):
             return dict(empty, outcome="invalid", reasons=["the earlier review this one builds on could not be read"],
                         notes=[], withheld=False)
-        findings, fixed = combine(result["findings"], earlier, result["earlier_findings"], review["since"])
+        findings, fixed = combine(result["findings"], earlier, result["earlier_findings"], review["since"],
+                                  review["changed"], review["description_changed"])
     else:
         findings, fixed = [dict(f, id=fingerprint(f)) for f in result["findings"]], []
         for f in findings:

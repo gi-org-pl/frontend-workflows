@@ -80,7 +80,9 @@ pushed new commits: you judge what changed since then, not the whole pull reques
     of the current head and a body that says what is still missing. Keep its title when the problem is the same; its
     inline comment is then kept rather than posted again.
   An earlier finding you do not report as fixed stays in the result in any case, and an earlier blocking finding stays
-  blocking whatever severity you give it - so report a finding as fixed only when you checked that it is.
+  blocking whatever severity you give it - so report a finding as fixed only when you checked that it is. A finding
+  counts as fixed only when the file it names changed since the earlier review (or, for a finding about the
+  description, when the description changed); otherwise it stays whatever you report.
 - The description: when `INDEX.md` says it changed since the earlier review, judge it again against the whole diff, as
   in a full review. When it is unchanged, the earlier review judged it; report a finding about it only where the new
   changes make something it says untrue.
@@ -194,8 +196,7 @@ rest of the diff answers.
   of the file itself, as in the `@@` hunk headers of `diff.patch` or in the checked-out file, never positions in
   `diff.patch`. The line must lie inside a hunk of that file, and the path must be one of the reviewed files; anything
   else is listed in the Pre-check comment only. A finding that cannot be attached to a line (something missing, for
-  example a test or
-  a document) has `inline: false`.
+  example a test or a document) has `inline: false`. A finding about the pull request description has `path: "pr.md"`.
 - One finding per problem. When the same problem appears in several places, report the first one and list the other
   places in its body.
 - At most 15 inline findings and at most 3 non-blocking ones. If there are more, keep the most serious. The workflow

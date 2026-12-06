@@ -30,7 +30,7 @@ def finding(severity="non-blocking", title="t", body="b", **extra):
 
 def full_review(reason="first"):
     return {"mode": "full", "since": "", "reason": reason, "record": "", "description_changed": True, "lines": 0,
-            "files": [], "whole": [], "earlier": 0}
+            "files": [], "whole": [], "earlier": 0, "changed": []}
 
 
 def scope(**extra):
@@ -176,8 +176,8 @@ EARLIER_MINOR = {"id": "fedcba9876543210", "severity": "non-blocking", "path": "
 
 
 def incremental_scope(**extra):
-    review = {"mode": "incremental", "since": SINCE, "reason": "", "record": "8" * 64, "description_changed": False,
-              "lines": 4, "files": ["src/a.ts"], "whole": [], "earlier": 2}
+    review = {"mode": "incremental", "since": SINCE, "reason": "", "record": "8" * 64, "description_changed": True,
+              "lines": 4, "files": ["src/a.ts"], "whole": [], "earlier": 2, "changed": ["src/a.ts"]}
     return scope(review=review, **extra)
 
 
@@ -260,6 +260,38 @@ class IncrementalOutcomeTest(unittest.TestCase):
         sc = incremental_scope(workflow_changes=[".github/workflows/ci.yml"])
         self.assertEqual(self.evaluate(res, sc=sc)["outcome"], "human")
         self.assertEqual(self.evaluate(res, coverage="partial")["outcome"], "human")
+
+    def test_fixed_counts_only_when_what_it_is_about_changed(self):
+        # Regression of the security review: "fixed" rested on the reviewer's
+        # word alone (and now resolves the thread).
+        both_fixed = result(earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed"), status(EARLIER_MINOR["id"], "fixed")])
+        cases = [
+            # (files changed since, description changed) -> ids still open
+            ((["src/a.ts"], True), []),
+            (([], True), [EARLIER_BLOCKING["id"]]),            # a description-only edit never drops a code finding
+            ((["src/a.ts"], False), [EARLIER_MINOR["id"]]),    # the description did not change
+            ((["src/other.ts"], False), sorted([EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]])),
+        ]
+        for (changed, description_changed), still_open in cases:
+            sc = incremental_scope()
+            sc["review"].update(changed=changed, description_changed=description_changed)
+            evaluation = self.evaluate(both_fixed, sc=sc)
+            self.assertEqual(self.ids(evaluation), still_open, (changed, description_changed))
+            self.assertEqual(sorted(e["id"] for e in evaluation["fixed"]),
+                             sorted({EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]} - set(still_open)))
+            for f in evaluation["findings"]:
+                self.assertIn("nothing it is about changed", f["body"])
+        sc = incremental_scope()
+        sc["review"].update(changed=[], description_changed=True)
+        self.assertEqual(self.evaluate(both_fixed, sc=sc)["outcome"], "changes")
+
+    def test_a_new_finding_at_the_place_and_title_of_an_earlier_one_is_that_finding(self):
+        same = finding("non-blocking", title="Off-by-one in the loop", line=2)
+        earlier = dict(EARLIER_BLOCKING, id=evaluate.fingerprint(same))
+        evaluation = self.evaluate(result([same]), earlier=[earlier])
+        self.assertEqual([(f["id"], f["severity"], bool(f.get("carried"))) for f in evaluation["findings"]],
+                         [(earlier["id"], "blocking", False)])
+        self.assertEqual(evaluation["outcome"], "changes")
 
     def test_a_full_review_ignores_earlier_ids(self):
         evaluation = outcome(result([finding(earlier_id=EARLIER_BLOCKING["id"])]))
