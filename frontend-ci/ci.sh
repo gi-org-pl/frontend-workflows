@@ -16,7 +16,16 @@
 #                          PACKAGE_MANAGER; runs a package.json script with
 #                          its arguments, e.g. "storybook:build --quiet"
 #   ci.sh plan             SHARDS (1-8) TIMEOUT (1-40, the test step of
-#                          frontend-e2e); prints shards=[1,...] for $GITHUB_OUTPUT
+#                          frontend-e2e) PROJECTS BROWSERS BROWSER_PER_PROJECT
+#                          BUILD_SCRIPT BUILD_OUTPUT_PATH; prints count=,
+#                          multi=, shared_build= and matrix={"include":[...]}
+#                          (one entry per test job) for $GITHUB_OUTPUT
+#   ci.sh e2e              PACKAGE_MANAGER E2E_SCRIPT PROJECT SHARD (i/n) MULTI;
+#                          runs the e2e script of one test job: --project=,
+#                          --shard= and, with MULTI, --reporter=list,blob
+#   ci.sh merge-reports <dir>
+#                          PACKAGE_MANAGER; merges the blob reports in <dir>
+#                          into playwright-report/
 #   ci.sh unit-plan        EVENT_NAME AFFECTED_SCRIPT SHARDS (1-8) SHARD_SCRIPT
 #                          MERGE_SCRIPT FULL_SUITE_PATHS; run in the working
 #                          directory of a checkout with the parents of HEAD.
@@ -168,15 +177,112 @@ cmd_run() {
   esac
 }
 
+# The test jobs of frontend-e2e: one per project of PROJECTS (or one for all
+# projects when it is empty), each split into SHARDS. Every value that ends up
+# in the matrix is checked here, so the JSON needs no escaping.
 cmd_plan() {
-  local shards="${SHARDS:-1}" timeout="${TIMEOUT:-25}" list i
+  local shards="${SHARDS:-1}" timeout="${TIMEOUT:-25}" per_project="${BROWSER_PER_PROJECT:-false}"
+  local build_script="${BUILD_SCRIPT:-}" output="${BUILD_OUTPUT_PATH:-}"
+  local projects=() browsers=() project i name shard key job_browsers entries="" count=0 multi shared_build
   [[ "$shards" =~ ^[1-8]$ ]] || die "shards must be a whole number from 1 to 8, got '$shards'"
   if ! [[ "$timeout" =~ ^[1-9][0-9]?$ ]] || [ "$timeout" -gt 40 ]; then
     die "timeout_minutes must be a whole number from 1 to 40, got '$timeout'"
   fi
-  list=1
-  for ((i = 2; i <= shards; i++)); do list="$list,$i"; done
-  echo "shards=[$list]"
+  read -r -d '' -a projects <<< "${PROJECTS:-}" || true
+  [ ${#projects[@]} -le 8 ] || die "projects may name at most 8 projects, got ${#projects[@]}"
+  for project in "${projects[@]}"; do
+    [[ "$project" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
+      die "projects: '$project' is not allowed (letters, digits and ._- only; a name with spaces cannot be selected)"
+  done
+  if [ ${#projects[@]} -gt 1 ] && [ "$(printf '%s\n' "${projects[@]}" | sort | uniq -d)" != "" ]; then
+    die "projects names a project twice"
+  fi
+  split_words "${BROWSERS:-}"
+  browsers=("${WORDS[@]}")
+  case "$per_project" in
+    true)
+      [ ${#projects[@]} -gt 0 ] || die "browser_per_project needs projects"
+      [ ${#browsers[@]} -eq 0 ] || die "browser_per_project takes the browser from the project; leave browsers empty"
+      for project in "${projects[@]}"; do
+        case "$project" in
+          chromium | firefox | webkit) ;;
+          *) die "browser_per_project: the project '$project' is not named chromium, firefox or webkit" ;;
+        esac
+      done
+      ;;
+    false) ;;
+    *) die "browser_per_project must be true or false, got '$per_project'" ;;
+  esac
+  if [ -n "$output" ]; then
+    [ -n "$build_script" ] || die "build_output_path needs build_script"
+    [[ "$output" =~ ^[A-Za-z0-9._/-]+$ && "$output" != /* && "/$output/" != */../* && "/$output/" != */./* ]] ||
+      die "build_output_path must be a relative path inside the working directory, got '$output'"
+  fi
+
+  [ ${#projects[@]} -gt 0 ] || projects=("")
+  for project in "${projects[@]}"; do
+    for ((i = 1; i <= shards; i++)); do
+      name="$project" shard="" key="${project:-all}"
+      if [ "$shards" -gt 1 ]; then
+        shard="$i/$shards"
+        name="${name:+$name }$shard"
+        key="${project:+$project-}$i"
+      fi
+      if [ "$per_project" = true ]; then job_browsers="$project"; else job_browsers="${browsers[*]}"; fi
+      entries="$entries${entries:+,}{\"name\":\"$name\",\"project\":\"$project\",\"shard\":\"$shard\",\"key\":\"$key\",\"browsers\":\"$job_browsers\"}"
+      count=$((count + 1))
+    done
+  done
+  if [ "$count" -gt 1 ]; then multi=true; else multi=false; fi
+  if [ "$multi" = true ] && [ -n "$output" ]; then shared_build=true; else shared_build=false; fi
+  echo "count=$count"
+  echo "multi=$multi"
+  echo "shared_build=$shared_build"
+  echo "matrix={\"include\":[$entries]}"
+}
+
+# One test job of frontend-e2e: the e2e script with the project and the shard
+# of its matrix entry. With more than one job (MULTI) each also writes a blob
+# report for the merge, next to the list output in the log.
+cmd_e2e() {
+  local args=()
+  if [ -n "${PROJECT:-}" ]; then
+    [[ "$PROJECT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "the project '$PROJECT' is not allowed"
+    args+=("--project=$PROJECT")
+  fi
+  if [ -n "${SHARD:-}" ]; then
+    if ! [[ "$SHARD" =~ ^([1-8])/([1-8])$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
+      die "the shard '$SHARD' is not i/n with 1 <= i <= n <= 8"
+    fi
+    args+=("--shard=$SHARD")
+  fi
+  case "${MULTI:-false}" in
+    true) args+=("--reporter=list,blob") ;;
+    false) ;;
+    *) die "MULTI must be true or false" ;;
+  esac
+  cmd_run "${E2E_SCRIPT:-}" "${args[@]}"
+}
+
+# Merges the blob reports in a directory into one HTML report,
+# playwright-report/ in the working directory. Nothing to merge is not an
+# error: a job that ran out of time writes no blob report. Only a missing
+# report counts as a failure of the merge, not the exit code, which some
+# versions of merge-reports set to 1 when a merged test failed.
+cmd_merge_reports() {
+  [ $# -eq 1 ] || die "merge-reports needs the directory of the blob reports"
+  if ! compgen -G "$1/*.zip" > /dev/null; then
+    echo "No blob report to merge in $1."
+    return 0
+  fi
+  rm -rf playwright-report
+  # Without a configuration the HTML reporter picks its own folder; name it
+  # (PLAYWRIGHT_HTML_REPORT before Playwright 1.45).
+  (
+    export PLAYWRIGHT_HTML_OUTPUT_DIR="$PWD/playwright-report" PLAYWRIGHT_HTML_REPORT="$PWD/playwright-report"
+    pm_exec playwright merge-reports --reporter=html "$1"
+  ) || true
+  [ -f playwright-report/index.html ] || die "playwright merge-reports wrote no report"
 }
 
 # A pull request runs the affected tests when the caller has an affected
@@ -316,10 +422,12 @@ case "$command" in
   install) cmd_install ;;
   run) cmd_run "$@" ;;
   plan) cmd_plan ;;
+  e2e) cmd_e2e ;;
+  merge-reports) cmd_merge_reports "$@" ;;
   unit-plan) cmd_unit_plan ;;
   unit) cmd_unit ;;
   playwright) cmd_playwright ;;
   browsers) cmd_browsers ;;
   serve) cmd_serve "$@" ;;
-  *) die "unknown command '$command' (check, env, install, run, plan, unit-plan, unit, playwright, browsers, serve)" ;;
+  *) die "unknown command '$command' (check, env, install, run, plan, e2e, merge-reports, unit-plan, unit, playwright, browsers, serve)" ;;
 esac
