@@ -20,7 +20,10 @@
 #               the queue (review/merge_group.py) - passed this check on its
 #               current head (MERGE_HEAD_REF, MERGE_HEAD_SHA, MERGE_BASE_REF,
 #               CHECK_RUN_ID), otherwise "human"
-#   report      evaluate, render and publish RESULT_FILE with SCOPE_FILE
+#   report      evaluate, render and publish RESULT_FILE with SCOPE_FILE; an
+#               incremental review (scope "review") is combined with the
+#               findings of the earlier review, read back from the Pre-check
+#               comment and checked to be the ones it was built on
 #   error       outcome "invalid" (REASON is a fixed code), exit 1
 #   recheck     pull_request_review: no new review and no writes; the check
 #               of the current head is derived again from the outcome the
@@ -54,6 +57,8 @@ STATE="gi-pre-check-state"
 [[ "${EVENT_TIME:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || EVENT_TIME=""
 [[ "${FINGERPRINT:-}" =~ ^[0-9a-f]{64}$ ]] || FINGERPRINT=""
 [[ "${CONFIG:-}" =~ ^[0-9a-f]{64}$ ]] || CONFIG=""
+# Set only by this script, from a complete review or a stored record.
+FINDINGS="" RECORD=""
 
 finish() { # outcome: exit with the status the contract gives it
   if python3 "$CONTRACTS" passes "$1"; then exit 0; fi
@@ -128,14 +133,21 @@ human_passes() { # after human_gate: the annotation, and whether "human" passes
 
 # The stored state of the Pre-check comment, from its second line, which only
 # the workflow writes: "head outcome fingerprint base merge_base patches
-# config reviewed" ("none" for a field an older version did not write; see
-# contracts.parse_state), or nothing for a comment without one.
+# config reviewed findings" ("none" for a field an older version did not
+# write; see contracts.parse_state), or nothing for a comment without one.
 stored_state() {
   local line
   line=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
     --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | split(\"\\n\")[1] // \"\"" | sed -n 1p) || return 1
   # Without the carriage returns a Python on Windows prints.
   python3 "$CONTRACTS" state "$line" | tr -d '\r'
+}
+
+# The third line of the Pre-check comment: the record of the findings of a
+# complete review (contracts.py, RECORD_RE), or nothing.
+stored_record() {
+  gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
+    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | split(\"\\n\")[2] // \"\"" | sed -n 1p | tr -d '\r'
 }
 
 # The event time recorded in the Pre-check comment ("" when there is none).
@@ -234,11 +246,20 @@ guard() {
   fi
 }
 
+# The record of the findings this comment stores (FINDINGS, its fingerprint,
+# and RECORD, the payload; contracts.py record), written with the state only
+# when both are well-formed; otherwise the state says findings=none, and the
+# next run reviews in full.
 upsert_comment() {
-  local file="$1" id stamped
+  local file="$1" id stamped record=""
   if [ -n "$EVENT_TIME" ]; then
+    if [[ "${FINDINGS:-}" =~ ^[0-9a-f]{64}$ ]] && [[ "${RECORD:-}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]; then
+      record="<!-- gi-pre-check-findings $RECORD -->"
+    else
+      FINDINGS=none
+    fi
     stamped=$(mktemp)
-    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA} -->"; sed -n '2,$p' "$file"; } > "$stamped"
+    { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA} findings=${FINDINGS:-none} -->"; [ -z "$record" ] || echo "$record"; sed -n '2,$p' "$file"; } > "$stamped"
     file="$stamped"
   fi
   id=$(comment_id) || id=""
@@ -453,7 +474,7 @@ carry)
     exit 1
   fi
   # The stored result as it is now: still the one the gate compared with.
-  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED < <(stored_state || true) || true
+  read -r _ stored_outcome stored_fingerprint _ _ stored_patches stored_config REVIEWED stored_findings < <(stored_state || true) || true
   if [ "${stored_patches:-}" != "$PATCHES" ] || [ "${stored_fingerprint:-}" != "$FINGERPRINT" ] \
     || [ "${stored_config:-}" != "$CONFIG" ] || ! [[ "${REVIEWED:-}" =~ ^[0-9a-f]{40}$ ]] \
     || ! python3 "$CONTRACTS" carryable "${stored_outcome:-none}"; then
@@ -470,6 +491,15 @@ carry)
   if ! id=$(comment_id) || [ -z "$id" ] || ! gh api "repos/$REPO/issues/comments/$id" --jq .body > "$out/stored.md"; then
     echo "::error title=Pre-check::Could not read the Pre-check comment, so nothing is carried over. Use \"Re-run all jobs\" to review it."
     exit 1
+  fi
+  # The record of the findings goes with the result, so that a later
+  # incremental review can build on the carried-over one; one that does not
+  # match the stored fingerprint is dropped (the next run reviews in full).
+  record_line=$(sed -n 3p "$out/stored.md" | tr -d '\r')
+  if python3 "$CONTRACTS" earlier "$record_line" "${stored_findings:-none}" "$out/earlier.json"; then
+    FINDINGS=$stored_findings
+    RECORD=${record_line#<!-- gi-pre-check-findings }
+    RECORD=${RECORD% -->}
   fi
   # Known before the comment is rendered, which says whether "needs a person"
   # passes here now.
@@ -509,7 +539,23 @@ PATCHES=$(jq -r '.patches // ""' "$SCOPE_FILE" 2> /dev/null || echo "")
 [[ "$PATCHES" =~ ^[0-9a-f]{64}$ ]] || PATCHES=""
 PUBLISHING_RESULT=true
 out=$(mktemp -d)
-python3 "$HERE/review/evaluate.py" "$RESULT_FILE" "$SCOPE_FILE" "$out/evaluation.json"
+# An incremental review builds on the stored result of commit SINCE: its
+# findings come from the record in the Pre-check comment - the workflow's own
+# comment, read again now - and only while that is still the result the
+# collector built on (the same head, the same record). Otherwise the result
+# this run would publish could drop findings; it publishes nothing.
+earlier=()
+if [ "$(jq -r '.review.mode // "full"' "$SCOPE_FILE")" = incremental ]; then
+  since=$(jq -r '.review.since // ""' "$SCOPE_FILE")
+  built_on=$(jq -r '.review.record // ""' "$SCOPE_FILE")
+  read -r stored_head _ _ _ _ _ _ _ stored_findings < <(stored_state || true) || true
+  if ! [[ "$since" =~ ^[0-9a-f]{40}$ ]] || [ "${stored_head:-}" != "$since" ] || [ "${stored_findings:-}" != "$built_on" ] \
+    || ! python3 "$CONTRACTS" earlier "$(stored_record || true)" "$built_on" "$out/earlier.json"; then
+    superseded "the stored result this incremental review builds on changed after the review started."
+  fi
+  earlier=("$out/earlier.json")
+fi
+python3 "$HERE/review/evaluate.py" "$RESULT_FILE" "$SCOPE_FILE" "$out/evaluation.json" "${earlier[@]}"
 outcome=$(jq -r .outcome "$out/evaluation.json")
 if [ "$outcome" = invalid ]; then
   REASON=invalid exec bash "$0" error
@@ -529,15 +575,18 @@ if [ "$(jq -r .withheld "$out/evaluation.json")" != true ]; then
   python3 "$HERE/review/evaluate.py" check-output "$out/evaluation.json" "$out/comment.md" "$out/inline.json"
 fi
 outcome=$(jq -r .outcome "$out/evaluation.json")
-# The Pre-check comment stores the outcome of this head for review events.
+# The Pre-check comment stores the outcome of this head for review events,
+# and, for a complete review, the record of its findings for the next
+# incremental review.
 STORED_OUTCOME="$outcome"
+read -r FINDINGS RECORD < <(python3 "$CONTRACTS" record "$out/evaluation.json" | tr -d '\r') || true
 if [ "$(jq -r .withheld "$out/evaluation.json")" = true ]; then
   python3 "$HERE/review/render.py" withheld "$out/evaluation.json" "$out"
 fi
 
 if ! guard; then
   remove_labels
-  STORED_OUTCOME=invalid
+  STORED_OUTCOME=invalid FINDINGS="" RECORD=""
   note_comment "❌ not current · the base branch moved and changed the diff" "The base branch moved while commit \`${HEAD_SHA:0:7}\` was being reviewed, and the diff of the pull request changed with it (another merge base and other patches), so the result is not published. Re-run the job." || true
   echo "::error title=Pre-check::The base branch moved during the review and changed the diff; re-run the job."
   exit 1

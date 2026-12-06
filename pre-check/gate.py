@@ -7,8 +7,11 @@ branch of it without GitHub.
 
 Verdicts (written to GITHUB_OUTPUT as verdict= and reason=, with the
 fingerprint of the description, the fingerprint of the review settings and,
-for carry, the patch set and the base it was taken against):
-  run     review the pull request
+for carry, the patch set and the base it was taken against; for run, since=
+or full_reason=, see incremental):
+  run     review the pull request: only the changes since the commit of the
+          stored result (since=, an incremental review) when that result can
+          be built on, otherwise all of it (full_reason= says why)
   carry   the pull request's patch set, description and review settings are
           byte-identical to those of the stored result (a merge of the base
           branch or a rebase that changed nothing the pull request shows):
@@ -49,7 +52,8 @@ def check_inputs(env):
     repo_owner = env.get("REPO", "").split("/")[0]
     if not re.match(r"^[A-Za-z0-9._-]{1,64}$", env.get("MODEL", "")):
         raise Invalid("model")
-    for key, low, high in (("MAX_TURNS", 1, 200), ("MAX_DIFF_LINES", 100, 20000), ("TIMEOUT", 1, 50), ("MAX_RUNS", 1, 60)):
+    for key, low, high in (("MAX_TURNS", 1, 200), ("MAX_DIFF_LINES", 100, 20000), ("TIMEOUT", 1, 50), ("MAX_RUNS", 1, 60),
+                           ("INCREMENTAL_MAX_LINES", 0, 20000), ("INCREMENTAL_MAX_SHARE", 1, 100)):
         if not in_range(env.get(key), low, high):
             raise Invalid(key.lower())
     for pattern in env.get("EXCLUDE_PATHS", "").splitlines():
@@ -134,10 +138,15 @@ def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
     limit = int(env["MAX_RUNS"])
     if runs > limit:
         return "block", "this pull request had {} pre-check runs in the last hour, more than {}; re-run the job later.".format(runs, limit)
-    return "run", "reviewing."
+    plan = incremental(gh, env)
+    if outputs is not None:
+        outputs.update(plan)
+    if plan.get("since"):
+        return "run", "reviewing the changes since commit {}, which the stored result is for.".format(plan["since"][:7])
+    return "run", "reviewing the whole pull request: {}.".format(contracts.FULL_REASONS[plan["full"]])
 
 
-MARKER = "<!-- gi-pre-check -->"
+MARKER = contracts.MARKER
 
 
 def stored_state(comments):
@@ -145,12 +154,56 @@ def stored_state(comments):
     the comment the workflow wrote (github-actions[bot], starting with the
     marker); its second line, which only the workflow writes. None when there
     is none."""
-    for comment in comments:
-        body = comment.get("body") or ""
-        if (comment.get("user") or {}).get("login") == "github-actions[bot]" and body.startswith(MARKER):
-            lines = body.split("\n")
-            return contracts.parse_state(lines[1]) if len(lines) > 1 else None
-    return None
+    body = contracts.pre_check_comment(comments)
+    return contracts.parse_state(contracts.comment_line(body, 1)) if body else None
+
+
+def incremental(gh, env):
+    """Whether this run may review only the changes since the stored result -
+    as a person re-reviews a pull request after new commits - and since which
+    commit: {"since": the head the stored result is for}, or {"full": a code
+    of contracts.FULL_REASONS}. Only a result the workflow stored in its own
+    comment counts, and only when all of these hold; the collector reads that
+    result again, works out the changes since its commit and still reviews in
+    full when they are too large or cannot be told apart from what the base
+    branch brought in (context/increment.py):
+    - a first attempt: "Re-run all jobs" (and "Re-run failed jobs") review
+      everything,
+    - incremental reviews are on (INCREMENTAL_MAX_LINES above 0),
+    - the stored result is of a finished review, written by a version that
+      records the review settings, with the same settings (the workflow
+      commit among them), and of a complete review - one that left a record
+      of its findings: the reviewer read its whole diff, nothing was cut and
+      nothing withheld,
+    - its head is an ancestor of this head, or this head itself (the compare
+      API says "ahead" or "identical"): not after a rebase or a force-push.
+    Any API failure means a full review."""
+    if env.get("RUN_ATTEMPT", "1") != "1":
+        return {"full": "rerun"}
+    if not in_range(env.get("INCREMENTAL_MAX_LINES"), 1, 20000):
+        return {"full": "off"}
+    repo, number, head = env["REPO"], env.get("PR_NUMBER", ""), env.get("HEAD_SHA", "")
+    if not re.match(r"^[0-9a-f]{40}$", head):
+        return {"full": "unknown"}
+    try:
+        state = stored_state(gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True))
+    except (github.GitHubError, KeyError, TypeError, AttributeError):
+        return {"full": "unknown"}
+    if not state or state["outcome"] not in contracts.CARRYABLE:
+        return {"full": "first"}
+    if state["config"] == "none":
+        return {"full": "older"}
+    if state["config"] != contracts.config_fingerprint(env):
+        return {"full": "settings"}
+    if state["findings"] == "none":
+        return {"full": "incomplete"}
+    try:
+        status = gh.api("repos/{}/compare/{}...{}?per_page=1".format(repo, state["head"], head)).get("status")
+    except (github.GitHubError, KeyError, TypeError, AttributeError):
+        return {"full": "unknown"}
+    if status not in ("ahead", "identical"):
+        return {"full": "rebased"}
+    return {"since": state["head"]}
 
 
 def carry_over(gh, env):
@@ -216,9 +269,9 @@ def main():
     # decided on.
     fingerprint = outputs.get("fingerprint") or pr_fingerprint(github, env)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-        fh.write("verdict={}\nreason={}\nfingerprint={}\nconfig={}\npatches={}\nbase={}\n".format(
+        fh.write("verdict={}\nreason={}\nfingerprint={}\nconfig={}\npatches={}\nbase={}\nsince={}\nfull_reason={}\n".format(
             verdict, reason, fingerprint, contracts.config_fingerprint(env), outputs.get("patches", ""),
-            outputs.get("base", "")))
+            outputs.get("base", ""), outputs.get("since", ""), outputs.get("full", "")))
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
             fh.write("Pre-check: {}\n".format(reason))

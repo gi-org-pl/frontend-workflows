@@ -5,7 +5,8 @@ policy](docs/INDEX.md#versioning).
 
 ## Unreleased
 
-Minor: a new workflow, and a pre-check that keeps reviews whose content did not change; callers change nothing.
+Minor: a new workflow, a pre-check that keeps reviews whose content did not change, and incremental reviews of new
+commits; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -38,6 +39,20 @@ Minor: a new workflow, and a pre-check that keeps reviews whose content did not 
     pre-check and leaves the check red. Only a section of the exact shape that workflow writes is left out, and the
     reviewer reads a fixed line in its place instead of the section, so what is reviewed is what is fingerprinted.
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#carry-over-to-a-byte-identical-head).
+- **`frontend-pre-check.yml`: incremental reviews.** A push of new commits on top of a commit whose complete review
+  the Pre-check comment stores is reviewed like a person re-reviews a pull request: only the pull request's own
+  changes since that commit (what a merge of the base branch brought in is left out; a file the base branch changed as
+  well goes in whole), with the whole diff, the description and the earlier review as context. The reviewer checks
+  every earlier finding again; one it does not report fixed stays in the result, and an earlier blocking finding stays
+  blocking. A finding given again keeps its inline comment. The comment always says which review ran - "Reviewed the
+  changes since `<commit>`" or "Full review of the pull request" with the reason - and lists the earlier findings
+  fixed. Full reviews as before after a rebase or force-push, with other review settings or a new version of the
+  workflow, after a run that did not finish or did not read everything, on any re-run, and when the changes since are
+  over the new optional inputs `incremental_max_lines` (default 1000; `0` turns incremental reviews off) or
+  `incremental_max_share` (default 50 % of the changed lines of the whole diff). The Pre-check comment gains a third
+  hidden line, the record of the findings of a complete review, and the state line its fingerprint (`findings=`); the
+  reviewer's output gains `earlier_findings` and `earlier_id`.
+  Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review).
 
 ## 2.2.0 - 2026-11-05
 

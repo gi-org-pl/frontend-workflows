@@ -12,7 +12,8 @@ from unittest import mock
 import fakes  # noqa: F401  (import paths)
 import render
 import typical
-from test_evaluate import finding, outcome, result, scope
+from test_evaluate import (EARLIER_BLOCKING, EARLIER_MINOR, finding, full_review, incremental_scope, outcome, result, scope,
+                           status)
 
 SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshots", "typical-comment.txt")
 
@@ -272,6 +273,54 @@ class CarriedTest(unittest.TestCase):
             carried = render.carried(comment, "a" * 40, "c" * 40)
         self.assertNotIn(render.HUMAN_STATUS["approved"], carried)
         self.assertIn(render.HUMAN_STATUS["none"], carried)
+
+    def test_the_record_of_findings_is_written_again_by_report_sh(self):
+        lines = self.stored().split("\n")
+        stored = "\n".join(lines[:2] + [render.contracts.RECORD_PREFIX + "QUJD -->"] + lines[2:])
+        carried = render.carried(stored, "a" * 40, "c" * 40)
+        self.assertNotIn("gi-pre-check-findings", carried)
+        self.assertEqual(carried, render.carried(self.stored(), "a" * 40, "c" * 40))
+
+
+class ReviewModeTest(unittest.TestCase):
+    """The comment always says which review ran."""
+
+    def comment(self, res, sc, earlier=None):
+        with mock.patch.dict(os.environ, typical.ENV):
+            return render.render(res, sc, outcome(res, sc, "full", earlier), "full")
+
+    def test_a_full_review_says_so_and_why(self):
+        self.assertIn("\n\nFull review of the pull request.\n\n", typical_comment()[0])
+        sc = scope(review=full_review("rebased"))
+        comment = self.comment(result(), sc)[0]
+        self.assertIn("Full review of the pull request: the reviewed commit is no longer in the history of the head "
+                      "(a rebase or a force-push).", comment)
+
+    def test_an_incremental_review_says_since_which_commit(self):
+        earlier = [dict(EARLIER_BLOCKING), dict(EARLIER_MINOR)]
+        res = result(earlier_findings=[status(EARLIER_MINOR["id"], "fixed")])
+        comment, inline = self.comment(res, incremental_scope(), earlier)
+        self.assertIn("Reviewed the changes since `ccccccc`: 4 changed line(s) in 1 file(s), with the whole diff as "
+                      "context; 2 earlier finding(s) checked again, 1 of them fixed.", comment)
+        self.assertIn("- Checked: the changes since `ccccccc`", comment)
+        # The earlier blocking finding was not reported fixed: it is still in
+        # the table, without a link to a line that may have moved, and not
+        # posted inline again.
+        self.assertIn("| 🔴 | Off\\-by\\-one in the loop | `a.ts` |", comment)
+        self.assertIn("Carried forward from an earlier review", comment)
+        self.assertEqual(inline, [])
+        self.assertIn("<details><summary>Fixed since `ccccccc` (1)</summary>", comment)
+        self.assertIn("- 🟡 Design comparison incomplete - `pr.md`", comment)
+
+    def test_a_finding_given_again_keeps_its_thread(self):
+        again = finding("blocking", title="Off-by-one, still there", line=3, inline=True, earlier_id=EARLIER_BLOCKING["id"])
+        res = result([again], earlier_findings=[status(EARLIER_MINOR["id"], "fixed")])
+        comment, inline = self.comment(res, incremental_scope(), [dict(EARLIER_BLOCKING), dict(EARLIER_MINOR)])
+        # Its inline comment carries the earlier id, which report.sh finds
+        # among the inline comments already posted and does not post again.
+        self.assertEqual([i["fingerprint"] for i in inline], [EARLIER_BLOCKING["id"]])
+        self.assertIn("<!-- gi-pre-check-finding {} -->".format(EARLIER_BLOCKING["id"]), inline[0]["body"])
+        self.assertIn("a.ts:3", comment)
 
 
 if __name__ == "__main__":

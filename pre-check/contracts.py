@@ -23,14 +23,22 @@ Command line, for report.sh:
                                       ("none" when it cannot be taken)
   contracts.py state LINE             print the fields of a state line
   contracts.py carryable OUTCOME      exit 0 if a stored OUTCOME may be carried over
+  contracts.py record EVALUATION_JSON print "HASH PAYLOAD", the record of the
+                                      findings of a complete review (nothing
+                                      for an incomplete one)
+  contracts.py earlier LINE HASH OUT  exit 0 and write the findings of the
+                                      record LINE to OUT when its payload has
+                                      the fingerprint HASH; 1 otherwise
 """
 
+import base64
 import hashlib
 import json
 import re
 import sys
+import zlib
 
-# Outcome -> (does frontend-pre-check / review pass, label)
+# Outcome ->(does frontend-pre-check / review pass, label)
 OUTCOMES = {
     "clean": (True, "pre-check: clean"),          # no findings, full deterministic coverage
     "advisory": (True, "pre-check: advisory"),    # only non-blocking findings, full coverage
@@ -267,15 +275,23 @@ def config_fingerprint(env):
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+# The Pre-check comment: the workflow's own comment (github-actions[bot]) that
+# starts with MARKER. Its second line is the state line, its third the record
+# of the findings of a complete review (both written by report.sh only).
+MARKER = "<!-- gi-pre-check -->"
+BOT = "github-actions[bot]"
+
 # The hidden second line of the Pre-check comment (report.sh writes it). The
-# fields after the outcome came with the carry-over; a line without them, from
-# an older version, is still read, and its result is never carried over.
+# fields after the outcome came with the carry-over, `findings` with the
+# incremental review; a line without them, from an older version, is still
+# read, and its result is never carried over or built on.
 STATE_RE = re.compile(
     r"^<!-- gi-pre-check-state event_time=(?P<event_time>[0-9TZ:-]{20}) fingerprint=(?P<fingerprint>[0-9a-f]{64}|none)"
     r" head=(?P<head>[0-9a-f]{40}) base=(?P<base>[0-9a-f]{40}|none) outcome=(?P<outcome>[a-z]+)"
     r"(?: merge_base=(?P<merge_base>[0-9a-f]{40}|none) patches=(?P<patches>[0-9a-f]{64}|none)"
-    r" config=(?P<config>[0-9a-f]{64}|none) reviewed=(?P<reviewed>[0-9a-f]{40}))? -->$")
-STATE_FIELDS = ("head", "outcome", "fingerprint", "base", "merge_base", "patches", "config", "reviewed")
+    r" config=(?P<config>[0-9a-f]{64}|none) reviewed=(?P<reviewed>[0-9a-f]{40})"
+    r"(?: findings=(?P<findings>[0-9a-f]{64}|none))?)? -->$")
+STATE_FIELDS = ("head", "outcome", "fingerprint", "base", "merge_base", "patches", "config", "reviewed", "findings")
 
 # The outcomes of a finished review, which a byte-identical pull request may
 # carry over to its new head. Not "invalid" or "skipped": they decide nothing.
@@ -292,6 +308,115 @@ def parse_state(line):
     if state["reviewed"] == "none":
         state["reviewed"] = state["head"]
     return state
+
+
+def pre_check_comment(comments):
+    """The body of the Pre-check comment among COMMENTS (the first comment by
+    the workflow's account that starts with the marker), or None. The state
+    and the record are read from it only: nothing a person or the pull request
+    writes elsewhere counts."""
+    for comment in comments or []:
+        body = (comment or {}).get("body") or ""
+        if ((comment.get("user") or {}).get("login") == BOT and body.startswith(MARKER)):
+            return body.replace("\r\n", "\n")
+    return None
+
+
+def comment_line(body, index):
+    lines = (body or "").split("\n")
+    return lines[index] if len(lines) > index else ""
+
+
+# The record of the findings of a complete review: the third line of the
+# Pre-check comment, `<!-- gi-pre-check-findings PAYLOAD -->`, PAYLOAD being
+# the findings (RECORD_SCHEMA) as compact JSON, compressed and base64-encoded,
+# so that nothing in it can end the HTML comment or render. The state line
+# holds its fingerprint (`findings=`). An incremental review re-checks these
+# findings; the record is what makes an earlier finding that the review does
+# not report fixed stay in the result.
+RECORD_PREFIX = "<!-- gi-pre-check-findings "
+RECORD_RE = re.compile(r"^<!-- gi-pre-check-findings (?P<payload>[A-Za-z0-9+/]+={0,2}) -->$")
+# Short enough that the comment stays within GitHub's 65536 characters with
+# the display cap of render.py (MAX_COMMENT); a longer record is not written,
+# and the next review is a full one.
+MAX_RECORD = 10000
+MAX_RECORD_JSON = 200000
+RECORD_SCHEMA = {
+    "type": "array", "maxItems": 30,
+    "items": {
+        "type": "object", "additionalProperties": False, "required": ["id", "severity", "path", "line", "side", "title"],
+        "properties": {
+            "id": {"type": "string", "maxLength": 16},
+            "severity": {"type": "string", "enum": ["blocking", "non-blocking"]},
+            "path": {"type": "string", "maxLength": 400},
+            "line": {"type": "integer", "minimum": 0},
+            "side": {"type": "string", "enum": ["RIGHT", "LEFT"]},
+            "title": {"type": "string", "maxLength": 90},
+        },
+    },
+}
+FINDING_ID = re.compile(r"^[0-9a-f]{16}$")
+
+
+def record_items(findings):
+    """The record entries of FINDINGS (each with its "id"); line 0 for none."""
+    return [{"id": f["id"], "severity": f["severity"], "path": f["path"], "line": int(f.get("line") or 0),
+             "side": f.get("side") or "RIGHT", "title": f["title"]} for f in findings]
+
+
+def encode_record(items):
+    """The payload of a record of ITEMS, or None when it is not a valid record
+    or too long to store."""
+    if not validate(items, RECORD_SCHEMA) or not all(FINDING_ID.match(i["id"]) for i in items):
+        return None
+    data = json.dumps(items, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    payload = base64.b64encode(zlib.compress(data, 9)).decode("ascii")
+    return payload if len(payload) <= MAX_RECORD else None
+
+
+def record_fingerprint(payload):
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def decode_record(line, expected):
+    """The findings of the record LINE, or None: when it is not a record line,
+    its payload does not have the fingerprint EXPECTED (the state line's
+    `findings`), or it does not decode to a valid record."""
+    match = RECORD_RE.match((line or "").strip())
+    if not match or len(match.group("payload")) > MAX_RECORD or not re.match(r"^[0-9a-f]{64}$", expected or ""):
+        return None
+    payload = match.group("payload")
+    if record_fingerprint(payload) != expected:
+        return None
+    try:
+        inflater = zlib.decompressobj()
+        data = inflater.decompress(base64.b64decode(payload, validate=True), MAX_RECORD_JSON)
+        if inflater.unconsumed_tail:
+            return None
+        items = json.loads(data.decode("utf-8"))
+    except (ValueError, zlib.error, UnicodeDecodeError):
+        return None
+    if not validate(items, RECORD_SCHEMA) or not all(FINDING_ID.match(i["id"]) for i in items):
+        return None
+    return items
+
+
+# Why a run reviewed the whole pull request rather than the changes since the
+# earlier review: a fixed code (gate.py, context/collect.py) and the text the
+# Pre-check comment shows.
+FULL_REASONS = {
+    "first": "there is no earlier complete review to build on",
+    "incomplete": "the earlier review did not cover the whole pull request",
+    "older": "the earlier review was published by an older version of the pre-check",
+    "settings": "the review settings or the version of the pre-check changed since the earlier review",
+    "rerun": "the run was re-run, and a re-run reviews everything",
+    "off": "incremental reviews are turned off",
+    "rebased": "the reviewed commit is no longer in the history of the head (a rebase or a force-push)",
+    "large": "the changes since the earlier review are over the limit for an incremental review",
+    "base": "the changes the base branch brought in could not be told apart from those of the pull request",
+    "changed": "the earlier review changed after this run started",
+    "unknown": "the earlier review or the changes since it could not be read",
+}
 
 
 def load_pages(path):
@@ -326,6 +451,24 @@ def main(argv):
         return 0
     if command == "carryable":
         return 0 if len(argv) > 2 and argv[2] in CARRYABLE else 1
+    if command == "record":
+        # Only a complete review leaves a record (evaluate.py "complete").
+        evaluation = load(argv[2])
+        if evaluation.get("complete") is True and isinstance(evaluation.get("findings"), list):
+            try:
+                payload = encode_record(record_items(evaluation["findings"]))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                payload = None
+            if payload:
+                print(record_fingerprint(payload), payload)
+        return 0
+    if command == "earlier":
+        items = decode_record(argv[2] if len(argv) > 2 else "", argv[3] if len(argv) > 3 else "")
+        if items is None or len(argv) < 5:
+            return 1
+        with open(argv[4], "w", encoding="utf-8") as fh:
+            json.dump(items, fh)
+        return 0
     if command == "state":
         state = parse_state(argv[2] if len(argv) > 2 else "")
         if state:

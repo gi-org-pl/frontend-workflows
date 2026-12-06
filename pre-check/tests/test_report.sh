@@ -18,12 +18,14 @@ case "$args" in
     if [ -n "${FAKE_HEAD_AFTER_LABEL:-}" ] && grep -q "issues/1/labels -f" "$FAKE_LOG"; then head=$FAKE_HEAD_AFTER_LABEL; fi
     jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" --argjson d "${FAKE_DRAFT:-false}" \
       --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b, repo: {full_name: "gi-org-pl/x"}}, draft: $d, body: $body, changed_files: $n}' ;;
+  # The third line of the Pre-check comment: the record of its findings.
+  *"issues/1/comments?per_page=100"*'split("\n")[2]'*) echo "${FAKE_RECORD:-}" ;;
   # The second line of the Pre-check comment, from FAKE_STORED: "head outcome
-  # fingerprint base [merge_base patches config reviewed]".
+  # fingerprint base [merge_base patches config reviewed [findings]]".
   *"issues/1/comments?per_page=100"*"split("*)
     if [ -n "${FAKE_STORED:-}" ]; then
-      read -r h o f b m p c r <<< "$FAKE_STORED"
-      echo "<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r} -->"
+      read -r h o f b m p c r x <<< "$FAKE_STORED"
+      echo "<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r}${x:+ findings=$x} -->"
     else
       echo ""
     fi ;;
@@ -92,7 +94,7 @@ posted_has() { grep -q -- "$1" "$FAKE_POSTED" 2> /dev/null; }
 labelled() { grep -q -- "labels\[\]=$1" "$FAKE_LOG"; }
 
 decisions='{"data_structures":[],"state":[],"api_contracts":[],"ux_behaviours":[],"new_dependencies":[],"architecture":[]}'
-mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
+mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"earlier_findings\":${2:-[]},\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
 echo '{"body": "", "draft": false}' > "$T/pr.json"
 FP=$(python3 "$HERE/contracts.py" fingerprint "$T/pr.json")
 PATCHES=$(python3 "$HERE/contracts.py" patches "$FILES" 1 "$TREE")
@@ -100,7 +102,8 @@ cat > "$T/scope.json" << EOF
 {"head":"$HEAD_SHA","base":"$BASE_SHA","merge_base":"$MB","patches":"$PATCHES","fingerprint":"$FP","standards":"$HEAD_SHA","reviewed":["src/a.ts"],"file_count":1,"diff_lines":3,
  "max_diff_lines":3000,"unlisted":0,"truncated":false,"not_reviewed":[],"excluded":[],"excluded_lines":0,"safe_assets":[],
  "unreviewable":[],"human_paths":[],"workflow_changes":[],"renamed":[],"issues":[],"figma":[],"docs":[],
- "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]}}
+ "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]},
+ "review":{"mode":"full","since":"","reason":"first","record":"","description_changed":true,"lines":0,"files":[],"whole":[],"earlier":0}}
 EOF
 report() { RESULT_FILE="$T/result.json" SCOPE_FILE="$T/scope.json" COVERAGE=full bash "$HERE/report.sh" report; }
 
@@ -204,7 +207,9 @@ posted_has "## Pre-check: ❌ not finished · the reviewer did not complete" || 
 mk_result '[]'
 older="EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT=$FP RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 check "the newest event publishes and records its time" 0 env EVENT_TIME=2026-10-21T10:05:00Z FINGERPRINT="$FP" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
-posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$HEAD_SHA -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
+posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$HEAD_SHA findings=[0-9a-f]\{64\} -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
+# A complete review leaves the record of its findings as the third line.
+sed -n 3p "$FAKE_POSTED" | grep -q "^<!-- gi-pre-check-findings [A-Za-z0-9+/=]* -->$" || { echo "FAIL record line"; failures=$((failures + 1)); }
 [ "$(sed -n 1p "$FAKE_POSTED")" = "<!-- gi-pre-check -->" ] || { echo "FAIL marker not first"; failures=$((failures + 1)); }
 check "an older publisher after a newer one, same head, same text: superseded" 1 env FAKE_PUBLISHED_TIME=2026-10-21T10:05:00Z bash -c "$older"
 if grep -q "comments -F\|comments/.* -F\|labels" "$FAKE_LOG" || [ -e "$FAKE_POSTED" ]; then echo "FAIL superseded run wrote"; failures=$((failures + 1)); fi
@@ -271,7 +276,7 @@ carry() { # outcome, then env assignments
     FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD $stored_outcome $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" "$@" bash "$HERE/report.sh" carry
 }
 check "carry: a stored clean result passes on the new head" 0 carry clean
-posted_has "gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$OLD_HEAD -->" || { echo "FAIL carried state line"; failures=$((failures + 1)); }
+posted_has "gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$OLD_HEAD findings=none -->" || { echo "FAIL carried state line"; failures=$((failures + 1)); }
 posted_has "Carried over to \`aaaaaaa\` without a new review" || { echo "FAIL carried note"; failures=$((failures + 1)); }
 posted_has "Stored summary." || { echo "FAIL carried comment lost its content"; failures=$((failures + 1)); }
 [ "$(grep -c "gi-pre-check-state" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two state lines"; failures=$((failures + 1)); }
@@ -301,6 +306,54 @@ grep -q 'Use "Re-run all jobs"' "$T/out" || { echo "FAIL re-run hint"; failures=
 check "carry: a mode changed at the head after the gate is not carried over" 1 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_TREE="$EXEC_TREE"
 check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_COMMENT_ID=""
 check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYSE=skipped EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" bash "$HERE/report.sh" publish
+
+# Incremental review: the result of the changes since OLD_HEAD is combined
+# with the findings of the stored result of OLD_HEAD, read back from the record
+# in the Pre-check comment - only while that is still the result the review
+# was built on.
+echo '{"complete": true, "findings": [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT", "title": "old bug", "body": "b", "inline": false}]}' > "$T/earlier-evaluation.json"
+read -r RECORD_HASH RECORD_PAYLOAD < <(python3 "$HERE/contracts.py" record "$T/earlier-evaluation.json" | tr -d '\r')
+RECORD_LINE="<!-- gi-pre-check-findings $RECORD_PAYLOAD -->"
+jq --arg since "$OLD_HEAD" --arg record "$RECORD_HASH" '.review = {mode: "incremental", since: $since, reason: "", record: $record, description_changed: false, lines: 3, files: ["src/a.ts"], whole: [], earlier: 1}' "$T/scope.json" > "$T/inc-scope.json"
+incremental() { # env assignments
+  env FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" FAKE_RECORD="$RECORD_LINE" EVENT_TIME=2026-10-21T10:00:00Z "$@" \
+    bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/inc-scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+}
+mk_result '[]'
+check "incremental: an earlier blocking finding not reported fixed keeps the check red" 1 incremental
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+posted_has 'Reviewed the changes since `ccccccc`' || { echo "FAIL incremental mode line"; failures=$((failures + 1)); }
+posted_has "Carried forward from an earlier review" || { echo "FAIL earlier finding not carried forward"; failures=$((failures + 1)); }
+labelled "pre-check: changes" || { echo "FAIL incremental changes label"; failures=$((failures + 1)); }
+posted_has "reviewed=$HEAD_SHA findings=[0-9a-f]\{64\} -->" || { echo "FAIL incremental result left no record"; failures=$((failures + 1)); }
+sed -n 3p "$FAKE_POSTED" | grep -q "^<!-- gi-pre-check-findings " || { echo "FAIL incremental record line"; failures=$((failures + 1)); }
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "incremental: an earlier finding reported fixed is gone, and the result passes" 0 incremental
+labelled "pre-check: clean" || { echo "FAIL fixed earlier finding still counted"; failures=$((failures + 1)); }
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+posted_has 'Fixed since `ccccccc` (1)' || { echo "FAIL fixed list"; failures=$((failures + 1)); }
+mk_result '[{"severity":"non-blocking","path":"src/a.ts","title":"old bug, moved","body":"b","inline":false,"earlier_id":"0123456789abcdef"}]'
+check "incremental: an earlier blocking finding given again as minor still blocks" 1 incremental
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "incremental: a stored result of another head publishes nothing" 1 incremental FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published over another stored result"; failures=$((failures + 1)); }
+if grep -q "labels -f" "$FAKE_LOG"; then echo "FAIL labelled over another stored result"; failures=$((failures + 1)); fi
+check "incremental: another record publishes nothing" 1 incremental FAKE_RECORD="<!-- gi-pre-check-findings QUJD -->"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published with another record"; failures=$((failures + 1)); }
+check "incremental: a stored result without a record publishes nothing" 1 incremental FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD none"
+check "incremental: an unreadable Pre-check comment publishes nothing" 1 incremental FAKE_FAIL="issues/1/comments?per_page=100"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published without the stored result"; failures=$((failures + 1)); }
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+STORED_WITH_RECORD=$(printf '%s\n' "$STORED_COMMENT" | sed "2a\\
+$RECORD_LINE")
+check "carry: the record of the findings goes with the carried-over result" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+  FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" bash "$HERE/report.sh" carry
+posted_has "reviewed=$OLD_HEAD findings=$RECORD_HASH -->" || { echo "FAIL carried findings fingerprint"; failures=$((failures + 1)); }
+[ "$(sed -n 3p "$FAKE_POSTED")" = "$RECORD_LINE" ] || { echo "FAIL carried record line"; failures=$((failures + 1)); }
+[ "$(grep -c "gi-pre-check-findings" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two records"; failures=$((failures + 1)); }
+check "carry: a record that does not match is dropped" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+  FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $(printf '7%.0s' $(seq 64))" bash "$HERE/report.sh" carry
+posted_has "reviewed=$OLD_HEAD findings=none -->" || { echo "FAIL mismatching record carried"; failures=$((failures + 1)); }
 
 # The review job's dispatch (report.sh publish) for every way the gate and the
 # analysis can end.
