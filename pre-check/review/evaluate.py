@@ -7,14 +7,23 @@ so that no presentation limit can change whether the check passes. The
 reviewer's own "result" field is ignored. The outcome is one of
 contracts.OUTCOMES.
 
+An incremental review (scope "review") is combined with the findings of the
+earlier review it builds on (EARLIER_JSON, the record report.sh read back from
+the Pre-check comment and checked; see combine): an earlier finding stays in
+the result unless the reviewer reports it fixed, and an earlier blocking one
+keeps blocking. The evaluation holds the findings of the result - the
+reviewer's, or the combined ones - each with its id, and whether the review
+was complete enough to be built on.
+
 Usage:
-  evaluate.py RESULT_JSON SCOPE_JSON EVALUATION_JSON
+  evaluate.py RESULT_JSON SCOPE_JSON EVALUATION_JSON [EARLIER_JSON]
       Environment: COVERAGE (full | partial | none). Writes the evaluation.
   evaluate.py check-output EVALUATION_JSON COMMENT INLINE_JSON
       Scans what render.py would publish; on a hit the evaluation becomes
       "human" with withheld=true (a scan can only fail a run, never pass it).
 """
 
+import hashlib
 import json
 import os
 import re
@@ -88,17 +97,114 @@ def human_reasons(scope, findings, coverage):
     return reasons
 
 
-def evaluate(result, scope, coverage, result_schema, scope_schema):
+def fingerprint(f):
+    """The id of a finding: its place and its title. The inline comment of a
+    finding carries it, so that the same finding is not posted twice."""
+    identity = "\n".join([f["path"], str(f.get("line") or ""), f.get("side", "RIGHT"), " ".join(f["title"].lower().split())])
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
+CARRIED_BODY = ("Carried forward from an earlier review: the review of the changes since `{}` did not report it as "
+                "fixed, so it still counts. Its details are in that earlier review (the history of this comment) and in "
+                "its inline comment, if it had one.")
+UNCHANGED_BODY = ("Carried forward from an earlier review: the review of the changes since `{}` reported it as fixed, "
+                  "but nothing it is about changed since then, so it still counts. Its details are in that earlier "
+                  "review (the history of this comment) and in its inline comment, if it had one.")
+# Where a finding about the pull request's description points (REVIEWER.md).
+DESCRIPTION_PATHS = ("", "pr.md", ".pre-check-context/pr.md")
+
+
+def may_be_fixed(finding, changed, description_changed):
+    """Whether an earlier finding can have been fixed since: the file it is
+    about changed since the reviewed commit (CHANGED, every name the commits
+    since touched), or it is about the description and the description
+    changed. Otherwise the reviewer's "fixed" does not count - a description
+    edit alone, or a change elsewhere, never drops a finding about code."""
+    if finding["path"] in DESCRIPTION_PATHS:
+        return description_changed
+    return finding["path"] in changed
+
+
+def combine(findings, earlier, statuses, since, changed=(), description_changed=False):
+    """The findings of an incremental review together with the EARLIER ones
+    (the record of the review it builds on): (findings, fixed).
+
+    - A finding the reviewer gives with the `earlier_id` of an earlier one is
+      that finding, still open: it keeps the earlier id - so its inline
+      comment is not posted again - and an earlier blocking finding stays
+      blocking whatever severity it is given now.
+    - A new finding at the same place with the same title as an earlier one
+      (the same fingerprint) is that finding too: no second id.
+    - An earlier finding the reviewer reports as fixed (`earlier_findings`,
+      status "fixed") and does not give again is fixed - left out and listed
+      as fixed - only when what it is about changed since (may_be_fixed);
+      otherwise it is carried forward, whatever the reviewer says.
+    - Any other earlier finding - one the reviewer reports open, or does not
+      mention at all - is carried forward as it was, with a fixed text.
+    An id that is not one of the earlier findings counts for nothing."""
+    known = {e["id"]: e for e in earlier}
+    claimed = {s["id"] for s in statuses if s["status"] == "fixed" and s["id"] in known}
+    combined, given = [], set()
+    for f in findings:
+        f = dict(f)
+        ref = f.pop("earlier_id", None)
+        if ref not in known and fingerprint(f) in known:
+            ref = fingerprint(f)
+        if ref in known:
+            given.add(ref)
+            f["id"] = ref
+            if known[ref]["severity"] == "blocking":
+                f["severity"] = "blocking"
+        else:
+            f["id"] = fingerprint(f)
+        combined.append(f)
+    fixed = []
+    for e in earlier:
+        if e["id"] in given:
+            continue
+        honoured = may_be_fixed(e, set(changed), description_changed)
+        if e["id"] in claimed and honoured:
+            fixed.append(e)
+            continue
+        body = (UNCHANGED_BODY if e["id"] in claimed else CARRIED_BODY).format(since[:7])
+        carried = {"id": e["id"], "severity": e["severity"], "path": e["path"], "side": e["side"], "title": e["title"],
+                   "body": body, "inline": False, "carried": True}
+        if e["line"]:
+            carried["line"] = e["line"]
+        combined.append(carried)
+    return combined, fixed
+
+
+def complete(scope, findings, coverage, withheld):
+    """Whether a later review may build on this one: the reviewer read its
+    whole diff, nothing of the change or its context was cut, every finding
+    was kept and nothing was withheld. Only then is a record of its findings
+    stored (contracts.encode_record)."""
+    return (not withheld and not scope["truncated"] and not scope["cut_sources"] and len(findings) <= MAX_FINDINGS
+            and (coverage == "full" or not scope["reviewed"]))
+
+
+def evaluate(result, scope, coverage, result_schema, scope_schema, earlier=None):
+    empty = {"blocking": 0, "advisory": 0, "total": 0, "complete": False, "findings": [], "fixed": []}
     if not contracts.validate(scope, scope_schema):
-        return {"outcome": "invalid", "reasons": ["the collected scope does not match its schema"], "notes": [],
-                "blocking": 0, "advisory": 0, "total": 0, "withheld": False}
+        return dict(empty, outcome="invalid", reasons=["the collected scope does not match its schema"], notes=[],
+                    withheld=False)
     if result == {"withheld": True}:  # package.py found credential-like text in the analyse job
-        return {"outcome": "human", "reasons": ["the reviewer's output contains text that looks like a credential"],
-                "notes": [], "blocking": 0, "advisory": 0, "total": 0, "withheld": True}
+        return dict(empty, outcome="human", reasons=["the reviewer's output contains text that looks like a credential"],
+                    notes=[], withheld=True)
     if not valid_result(result, result_schema):
-        return {"outcome": "invalid", "reasons": ["the reviewer returned no valid result"], "notes": [],
-                "blocking": 0, "advisory": 0, "total": 0, "withheld": False}
-    findings = result["findings"]
+        return dict(empty, outcome="invalid", reasons=["the reviewer returned no valid result"], notes=[], withheld=False)
+    review = scope["review"]
+    if review["mode"] == "incremental":
+        if earlier is None or not contracts.validate(earlier, contracts.RECORD_SCHEMA):
+            return dict(empty, outcome="invalid", reasons=["the earlier review this one builds on could not be read"],
+                        notes=[], withheld=False)
+        findings, fixed = combine(result["findings"], earlier, result["earlier_findings"], review["since"],
+                                  review["changed"], review["description_changed"])
+    else:
+        findings, fixed = [dict(f, id=fingerprint(f)) for f in result["findings"]], []
+        for f in findings:
+            f.pop("earlier_id", None)
     blocking = sum(1 for f in findings if f["severity"] == "blocking")
     advisory = len(findings) - blocking
     reasons = human_reasons(scope, findings, coverage)
@@ -117,7 +223,8 @@ def evaluate(result, scope, coverage, result_schema, scope_schema):
     if withheld:
         outcome = "human"
     return {"outcome": outcome, "reasons": reasons, "notes": notes, "blocking": blocking, "advisory": advisory,
-            "total": len(findings), "withheld": withheld}
+            "total": len(findings), "withheld": withheld, "complete": complete(scope, findings, coverage, withheld),
+            "findings": findings, "fixed": fixed}
 
 
 def load_or_none(path):
@@ -134,19 +241,21 @@ def main(argv):
             published = fh.read()
         published += "\n".join(item["body"] for item in contracts.load(argv[4]))
         if leaks(published):
-            evaluation.update({"outcome": "human", "withheld": True})
+            evaluation.update({"outcome": "human", "withheld": True, "complete": False})
             evaluation["reasons"].append("the rendered output contains text that looks like a credential")
             with open(argv[2], "w", encoding="utf-8") as fh:
                 json.dump(evaluation, fh)
         return 0
-    if len(argv) != 4:
+    if len(argv) not in (4, 5):
         print(__doc__, file=sys.stderr)
         return 2
     result, scope = load_or_none(argv[1]), load_or_none(argv[2])
+    earlier = load_or_none(argv[4]) if len(argv) == 5 else None
     coverage = os.environ.get("COVERAGE", "none")
     evaluation = evaluate(result, scope, coverage,
                           contracts.load(os.path.join(HERE, "schema.json")),
-                          contracts.load(os.path.join(os.path.dirname(HERE), "context", "scope.schema.json")))
+                          contracts.load(os.path.join(os.path.dirname(HERE), "context", "scope.schema.json")),
+                          earlier)
     assert evaluation["outcome"] in contracts.OUTCOMES
     with open(argv[3], "w", encoding="utf-8") as fh:
         json.dump(evaluation, fh)

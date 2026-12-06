@@ -13,6 +13,7 @@ import collect
 import contracts
 import diff
 import documents
+import increment
 
 PATCH = "@@ -1,2 +1,3 @@\n a\n+b\n c"
 DEFAULT = list(diff.EXCLUDE_POLICY)
@@ -483,6 +484,281 @@ class CollectTest(unittest.TestCase):
             routes["repos/gi-org-pl/app/pulls/1/files*"] = GitHubError("down")
             with self.assertRaises(GitHubError):
                 collect.collect(FakeGitHub(routes), self.env(tmp))
+
+    def test_a_full_review_says_why(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = collect.collect(FakeGitHub(self.routes()), self.env(tmp, FULL_REASON="rebased"))
+        self.assertEqual((scope["review"]["mode"], scope["review"]["reason"]), ("full", "rebased"))
+        with tempfile.TemporaryDirectory() as tmp:
+            scope = collect.collect(FakeGitHub(self.routes()), self.env(tmp, FULL_REASON="anything else"))
+        self.assertEqual(scope["review"]["reason"], "unknown")
+
+
+# The changes of a pull request since the reviewed commit (increment.py).
+OWN = "@@ -1,2 +1,3 @@\n a\n+own change\n c"
+BASE_PATCH = "@@ -1 +1 @@\n-x\n+from the base branch"
+
+
+def g(name, patch=PATCH, status="modified", changes=1, old=None):
+    return f(name, status=status, patch=patch, changes=changes, old=old)
+
+
+class IncrementTest(unittest.TestCase):
+    def test_only_the_pull_requests_own_commits(self):
+        # Nothing came in from the base branch: the patch of every file the
+        # new commits changed is the increment; a file they did not change
+        # is not in it, however its patch in the pull request looks now.
+        records, whole = increment.compute([g("src/a.ts", OWN)], [], [g("src/a.ts"), g("src/b.ts")])
+        self.assertEqual(([r["patch"] for r in records], whole), ([OWN], []))
+
+    def test_content_merged_in_from_the_base_branch_is_left_out(self):
+        head = [g("src/a.ts", OWN), g("src/base-only.ts", BASE_PATCH)]
+        records, whole = increment.compute(head, [g("src/base-only.ts", BASE_PATCH)], [g("src/a.ts")])
+        self.assertEqual([r["filename"] for r in records], ["src/a.ts"])
+        self.assertEqual(whole, [])
+
+    def test_a_file_both_changed_is_given_whole(self):
+        mixed = "@@ -1,3 +1,4 @@\n-x\n+from the base branch\n+own change\n c"
+        pr_patch = "@@ -1,2 +1,3 @@\n from the base branch\n+own change\n c"
+        records, whole = increment.compute([g("src/a.ts", mixed)], [g("src/a.ts", BASE_PATCH)], [g("src/a.ts", pr_patch)])
+        self.assertEqual(([r["patch"] for r in records], whole), ([pr_patch], ["src/a.ts"]))
+
+    def test_a_rename_counts_by_both_names(self):
+        head = [g("src/new.ts", OWN, status="renamed", old="src/old.ts")]
+        records, whole = increment.compute(head, [g("src/old.ts", BASE_PATCH)], [g("src/new.ts", "pr")])
+        self.assertEqual(([r["patch"] for r in records], whole), (["pr"], ["src/new.ts"]))
+
+    def test_a_reverted_change_of_the_pull_request_is_in_the_increment(self):
+        # The new commits take a change of the pull request back: the file is
+        # no longer in its diff, and the revert is what to review.
+        revert = "@@ -1,3 +1,2 @@\n a\n-own change\n c"
+        records, _ = increment.compute([g("src/a.ts", revert)], [], [])
+        self.assertEqual([r["patch"] for r in records], [revert])
+
+    def test_an_unclear_mix_reviews_everything(self):
+        # The base branch changed a file the pull request no longer changes,
+        # and the head's patch is not the base branch's: unknown.
+        with self.assertRaises(increment.Unclear) as caught:
+            increment.compute([g("src/a.ts", OWN)], [g("src/a.ts", BASE_PATCH)], [])
+        self.assertEqual(str(caught.exception), "base")
+        # Without a patch nothing is known to be identical.
+        with self.assertRaises(increment.Unclear):
+            increment.compute([g("logo.png", None)], [g("logo.png", None)], [])
+
+    def test_the_compare_api_answers(self):
+        self.assertEqual(increment.files_of({"status": "ahead", "files": [g("a")]}, "rebased"), [g("a")])
+        self.assertEqual(increment.files_of({"status": "identical"}, "rebased"), [])
+        for status in ("diverged", "behind", None):
+            with self.assertRaises(increment.Unclear) as caught:
+                increment.files_of({"status": status, "files": []}, "rebased")
+            self.assertEqual(str(caught.exception), "rebased")
+        with self.assertRaises(increment.Unclear) as caught:
+            increment.files_of({"status": "ahead", "files": [g("f{}".format(i)) for i in range(300)]}, "rebased")
+        self.assertEqual(str(caught.exception), "large")
+
+
+SINCE = "c" * 40
+HEAD = "a" * 40
+OLD_MB = "d" * 40
+NEW_MB = "e" * 40
+EARLIER = [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT",
+            "title": "Off-by-one in the loop"}]
+
+
+def stored_comment(findings=EARLIER, head=SINCE, merge_base=OLD_MB, fingerprint=None, record=None, anchor=None,
+                   outcome="changes"):
+    """The Pre-check comment of a complete review of HEAD (its own anchor),
+    or, with ANCHOR and OUTCOME "invalid", that of a later run on HEAD that
+    ended without a result and kept the anchor of the review of ANCHOR."""
+    payload = contracts.encode_record(findings)
+    digest = record if record is not None else contracts.record_fingerprint(payload)
+    fingerprint = fingerprint or contracts.fingerprint({"body": "", "draft": False})
+    state = ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} outcome={} "
+             "merge_base={} patches={} config={} reviewed={} findings={} anchor={} anchor_merge_base={} "
+             "anchor_config={} anchor_fingerprint={} -->").format(
+                 fingerprint, head, "b" * 40, outcome, merge_base, "e" * 64, "9" * 64, head, digest, anchor or head,
+                 merge_base, "9" * 64, fingerprint)
+    text = (["## Pre-check: ❌ changes needed · 1 blocking finding", "", "Earlier summary."] if outcome == "changes" else
+            ["## Pre-check: ❌ not finished · the reviewer did not complete", "", "Nothing was decided."])
+    return {"user": {"login": "github-actions[bot]"}, "node_id": "IC_1",
+            "body": "\n".join([contracts.MARKER, state, contracts.RECORD_PREFIX + payload + " -->"] + text)}
+
+
+class CollectIncrementalTest(unittest.TestCase):
+    """The collector of an incremental review: only the changes since the
+    reviewed commit in diff.patch, the whole diff and the earlier review as
+    context - or a full review, with the reason, whenever that cannot be
+    established."""
+
+    env = CollectTest.env
+
+    def routes(self, head=HEAD, merge_base=OLD_MB, comments=None, head_files=None, base_files=None, status="ahead"):
+        routes = CollectTest.routes(self, head)
+        routes["repos/gi-org-pl/app/pulls/1/files*"] = [g("src/a.ts", "@@ -1,2 +1,4 @@\n a\n+b\n+own change\n c", changes=2),
+                                                         g("src/b.ts", changes=8)]
+        routes["repos/gi-org-pl/app/pulls/1"]["changed_files"] = 2
+        routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format("b" * 40, head)] = {"merge_base_commit": {"sha": merge_base}}
+        routes["repos/gi-org-pl/app/issues/1/comments?per_page=100"] = [stored_comment()] if comments is None else comments
+        routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(SINCE, head)] = {
+            "status": status, "files": [g("src/a.ts", OWN)] if head_files is None else head_files}
+        routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_MB, NEW_MB)] = {
+            "status": "ahead", "files": base_files or []}
+        return routes
+
+    def collect(self, routes=None, **extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self.env(tmp, **dict({"SINCE": SINCE, "INCREMENTAL_MAX_LINES": "1000", "INCREMENTAL_MAX_SHARE": "50"}, **extra))
+            scope = collect.collect(FakeGitHub(routes or self.routes()), env)
+            texts = {}
+            for name in ("diff.patch", "pr-diff.patch", "previous.md", "INDEX.md", "PROMPT.md"):
+                path = os.path.join(env["CTX"], name)
+                if os.path.exists(path):
+                    with open(path, encoding="utf-8") as fh:
+                        texts[name] = fh.read()
+        return scope, texts
+
+    def test_only_the_changes_since_the_reviewed_commit_are_reviewed(self):
+        scope, texts = self.collect()
+        schema = contracts.load(os.path.join(fakes.ROOT, "context", "scope.schema.json"))
+        self.assertEqual(contracts.errors(scope, schema), [])
+        review = scope["review"]
+        self.assertEqual((review["mode"], review["since"], review["reason"], review["lines"], review["files"], review["earlier"]),
+                         ("incremental", SINCE, "", 1, ["src/a.ts"], 1))
+        self.assertEqual(review["record"], contracts.record_fingerprint(contracts.encode_record(EARLIER)))
+        self.assertFalse(review["description_changed"])
+        # diff.patch, which the reviewer must read in full, is the increment;
+        # the whole diff is context.
+        self.assertIn("+own change", texts["diff.patch"])
+        self.assertNotIn("src/b.ts", texts["diff.patch"])
+        self.assertIn("src/b.ts", texts["pr-diff.patch"])
+        # The scope keeps describing the whole pull request (rules, links).
+        self.assertEqual((scope["reviewed"], scope["diff_lines"]), (["src/a.ts", "src/b.ts"], 10))
+        self.assertIn("0123456789abcdef", texts["previous.md"])
+        self.assertIn("BEGIN QUOTED DATA", texts["previous.md"])
+        self.assertIn("Earlier summary.", texts["previous.md"])
+        self.assertNotIn("gi-pre-check-state", texts["previous.md"])
+        self.assertIn("Incremental review: the changes since commit " + SINCE, texts["INDEX.md"])
+        self.assertIn("The description is unchanged", texts["INDEX.md"])
+        self.assertIn("incremental review of the changes since commit " + SINCE, texts["PROMPT.md"])
+
+    def test_what_the_base_branch_brought_in_is_left_out(self):
+        head_files = [g("src/a.ts", OWN), g("src/c.ts", BASE_PATCH)]
+        routes = self.routes(merge_base=NEW_MB, head_files=head_files, base_files=[g("src/c.ts", BASE_PATCH)])
+        scope, texts = self.collect(routes)
+        self.assertEqual((scope["review"]["mode"], scope["review"]["files"]), ("incremental", ["src/a.ts"]))
+        self.assertNotIn("src/c.ts", texts["diff.patch"])
+
+    def test_a_change_without_a_reviewable_diff_is_never_dropped(self):
+        # Regression of the security review: a rewrite of src/b.ts whose patch
+        # since the reviewed commit is over the patch cap (150 KB) while its
+        # patch in the whole diff is small. Before, the increment classified
+        # b.ts as unreviewable, the scope (built from the whole diff) did not
+        # list it, and the review covered src/a.ts only - possibly "clean".
+        huge = "@@ -1 +1,9000 @@\n" + "+x = 1\n" * 30000
+        for b in (g("src/b.ts", huge, changes=2), g("src/b.ts", None, changes=2), g("src/b.ts", OWN, status="changed")):
+            scope, texts = self.collect(self.routes(head_files=[g("src/a.ts", OWN), b]))
+            self.assertEqual((scope["review"]["mode"], scope["review"]["reason"]), ("full", "unreviewable"), b["status"])
+            self.assertIn("src/b.ts", texts["diff.patch"])
+            self.assertEqual(scope["reviewed"], ["src/a.ts", "src/b.ts"])
+
+    def test_a_change_the_whole_diff_lists_the_same_way_stays_incremental(self):
+        # logo.png is an image in the whole diff and in the increment: listed
+        # either way, and its changed lines count towards the limits.
+        routes = self.routes(head_files=[g("src/a.ts", OWN), g("logo.png", None, changes=3, status="modified")])
+        routes["repos/gi-org-pl/app/pulls/1/files*"].append(g("logo.png", None, changes=3))
+        routes["repos/gi-org-pl/app/pulls/1"]["changed_files"] = 3
+        scope, _ = self.collect(routes)
+        self.assertEqual((scope["review"]["mode"], scope["review"]["lines"]), ("incremental", 1))
+        # 1 reviewed + 3 skipped lines: over 30 % of the 10 lines of the whole diff.
+        scope, _ = self.collect(routes, INCREMENTAL_MAX_SHARE="30")
+        self.assertEqual(scope["review"]["reason"], "large")
+
+    def test_the_names_the_commits_since_touched_are_recorded(self):
+        head_files = [g("src/a.ts", OWN), g("src/new.ts", OWN, status="renamed", old="src/old.ts"),
+                      g("src/gone.ts", "@@ -1 +0,0 @@\n-x", status="removed")]
+        scope, _ = self.collect(self.routes(head_files=head_files), INCREMENTAL_MAX_SHARE="100")
+        self.assertEqual(scope["review"]["changed"], ["src/a.ts", "src/gone.ts", "src/new.ts", "src/old.ts"])
+        self.assertEqual(self.collect(self.routes(head_files=[], status="identical"))[0]["review"]["changed"], [])
+
+    def test_names_only_a_merge_of_the_base_brought_in_are_not_changed(self):
+        # src/c.ts came in with a merge of the base branch only: a finding
+        # about it cannot be marked fixed by that merge.
+        head_files = [g("src/a.ts", OWN), g("src/c.ts", BASE_PATCH), g("src/d.ts", BASE_PATCH, status="removed")]
+        base_files = [g("src/c.ts", BASE_PATCH), g("src/d.ts", BASE_PATCH, status="removed")]
+        scope, _ = self.collect(self.routes(merge_base=NEW_MB, head_files=head_files, base_files=base_files))
+        self.assertEqual((scope["review"]["mode"], scope["review"]["changed"]), ("incremental", ["src/a.ts"]))
+        # A file both changed is given whole and counts as changed.
+        routes = self.routes(merge_base=NEW_MB, head_files=[g("src/a.ts", "mixed")], base_files=[g("src/a.ts", BASE_PATCH)])
+        self.assertEqual(self.collect(routes)[0]["review"]["changed"], ["src/a.ts"])
+
+    def test_an_edited_comment_is_not_built_on(self):
+        routes = self.routes()
+        routes["graphql edits"] = fakes.edits({"__typename": "User", "login": "writer"})
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "edited")
+
+    def test_a_carried_over_comment_still_gives_its_text(self):
+        # Re-anchored to the carried head: the comment is that of the review.
+        scope, texts = self.collect(self.routes(comments=[stored_comment(head=SINCE, anchor=SINCE)]))
+        self.assertIn("Earlier summary.", texts["previous.md"])
+        self.assertNotIn("Not available", texts["previous.md"])
+
+    def test_a_run_without_a_result_keeps_the_last_complete_review(self):
+        # The comment is now that of a run on another commit that did not
+        # finish; it kept the anchor: the review of SINCE and its findings.
+        routes = self.routes(comments=[stored_comment(head="f" * 40, anchor=SINCE, outcome="invalid")])
+        scope, texts = self.collect(routes)
+        self.assertEqual((scope["review"]["mode"], scope["review"]["since"]), ("incremental", SINCE))
+        self.assertIn("0123456789abcdef", texts["previous.md"])
+        self.assertIn("Not available: a later run, on commit " + "f" * 40, texts["previous.md"])
+        self.assertNotIn("not finished", texts["previous.md"])
+        # The gate decided on another anchor: full.
+        routes = self.routes(comments=[stored_comment(head=SINCE, anchor="f" * 40, outcome="invalid")])
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "changed")
+
+    def test_a_changed_description_is_judged_again(self):
+        routes = self.routes(comments=[stored_comment(fingerprint="f" * 64)])
+        scope, texts = self.collect(routes)
+        self.assertTrue(scope["review"]["description_changed"])
+        self.assertIn("judge the description again", texts["INDEX.md"])
+
+    def test_fallbacks_review_everything_with_the_reason(self):
+
+        cases = [
+            ({}, {"comments": [stored_comment(head="f" * 40)]}, "changed"),
+            ({}, {"comments": [stored_comment(record="7" * 64)]}, "changed"),
+            ({}, {"comments": []}, "changed"),
+            ({}, {"comments": [dict(stored_comment(), user={"login": "someone"})]}, "changed"),
+            ({}, {"comments": [stored_comment(merge_base="none")]}, "changed"),
+            ({"GITHUB_RUN_ATTEMPT": "2"}, {}, "rerun"),
+            ({"INCREMENTAL_MAX_LINES": "0"}, {}, "off"),
+            ({}, {"status": "diverged"}, "rebased"),
+            ({}, {"merge_base": NEW_MB, "head_files": [g("src/z.ts", OWN)], "base_files": [g("src/z.ts", BASE_PATCH)]}, "base"),
+            # Over the share of the whole diff (10 lines, 50 %) or the lines.
+            ({}, {"head_files": [g("src/a.ts", OWN, changes=6)]}, "large"),
+            ({"INCREMENTAL_MAX_LINES": "5", "INCREMENTAL_MAX_SHARE": "100"}, {"head_files": [g("src/a.ts", OWN, changes=6)]}, "large"),
+        ]
+        for extra, route_args, code in cases:
+            scope, texts = self.collect(self.routes(**route_args), **extra)
+            self.assertEqual((scope["review"]["mode"], scope["review"]["reason"]), ("full", code), (extra, route_args))
+            self.assertNotIn("pr-diff.patch", texts)
+            self.assertNotIn("previous.md", texts)
+            self.assertIn("src/b.ts", texts["diff.patch"])
+            self.assertIn("full review", texts["PROMPT.md"])
+
+    def test_the_whole_file_counts_towards_the_limits(self):
+        # A file the base branch changed too is given whole: 2 of 10 lines.
+        routes = self.routes(merge_base=NEW_MB, head_files=[g("src/a.ts", "mixed")], base_files=[g("src/a.ts", BASE_PATCH)])
+        scope, texts = self.collect(routes)
+        self.assertEqual((scope["review"]["lines"], scope["review"]["whole"]), (2, ["src/a.ts"]))
+        self.assertIn("+own change", texts["diff.patch"])
+
+    def test_an_api_failure_reviews_everything(self):
+        routes = self.routes()
+        routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(SINCE, HEAD)] = GitHubError("down")
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "unknown")
+        routes = self.routes()
+        routes["repos/gi-org-pl/app/issues/1/comments?per_page=100"] = GitHubError("down")
+        self.assertEqual(self.collect(routes)[0]["review"]["reason"], "unknown")
 
 
 if __name__ == "__main__":

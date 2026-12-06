@@ -6,9 +6,10 @@ import hashlib
 import os
 import sys
 import unittest
+import unittest.mock
 
 import fakes
-from fakes import FakeGitHub, GitHubError
+from fakes import WORKFLOW, FakeGitHub, GitHubError, edits
 
 sys.path.insert(0, fakes.ROOT)
 import gate  # noqa: E402
@@ -23,6 +24,7 @@ def env(**extra):
             "ACTOR": "someone", "HAS_TOKEN": "true", "MAX_RUNS": "8",
             "CALLER_REF": "gi-org-pl/app/.github/workflows/frontend-pre-check.yml@refs/pull/7/merge",
             "MODEL": "sonnet", "MAX_TURNS": "60", "MAX_DIFF_LINES": "3000", "TIMEOUT": "20",
+            "INCREMENTAL_MAX_LINES": "1000", "INCREMENTAL_MAX_SHARE": "50",
             "EXCLUDE_PATHS": "*.test.ts", "DOC_REPOS": "gi-org-pl/product",
             "WORKFLOW_SHA": "a" * 40, "WORKFLOW_REPOSITORY": "gi-org-pl/frontend-workflows", "STANDARDS_REF": "b" * 40}
     data.update(extra)
@@ -85,7 +87,9 @@ class InputTest(unittest.TestCase):
     def test_invalid_inputs(self):
         for extra in [{"MODEL": "sonnet --mcp-config x"}, {"MODEL": "a\nb"}, {"MAX_TURNS": "0"}, {"MAX_TURNS": "60 --x"},
                       {"MAX_DIFF_LINES": "50"}, {"TIMEOUT": "60"}, {"MAX_RUNS": "100"}, {"EXCLUDE_PATHS": "a b"},
-                      {"DOC_REPOS": "other/repo"}, {"WORKFLOW_SHA": ""}, {"STANDARDS_REF": "main"}, {"WORKFLOW_REPOSITORY": "../x"}]:
+                      {"DOC_REPOS": "other/repo"}, {"WORKFLOW_SHA": ""}, {"STANDARDS_REF": "main"}, {"WORKFLOW_REPOSITORY": "../x"},
+                      {"INCREMENTAL_MAX_LINES": "-1"}, {"INCREMENTAL_MAX_LINES": "30000"}, {"INCREMENTAL_MAX_SHARE": "0"},
+                      {"INCREMENTAL_MAX_SHARE": "101"}, {"INCREMENTAL_MAX_SHARE": ""}]:
             with self.assertRaises(gate.Invalid, msg=str(extra)):
                 gate.check_inputs(env(**extra))
 
@@ -135,14 +139,26 @@ def record(name="src/a.ts", patch="@@ -1 +1 @@\n-a\n+b", status="modified", sha=
     return data
 
 
-def state_line(patches, fingerprint, config, outcome="clean", head=OLD_HEAD, reviewed=None):
+def anchor_fields(findings, anchor, config, fingerprint):
+    """The anchor part of a state line: findings=none, or the last complete
+    review (contracts.STATE_RE)."""
+    if findings == "none":
+        return " findings=none"
+    return " findings={} anchor={} anchor_merge_base={} anchor_config={} anchor_fingerprint={}".format(
+        findings, anchor, BASE, config, fingerprint)
+
+
+def state_line(patches, fingerprint, config, outcome="clean", head=OLD_HEAD, reviewed=None, findings=None,
+               anchor=None, anchor_config=None):
     return ("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} outcome={} "
-            "merge_base={} patches={} config={} reviewed={} -->").format(
-                fingerprint, head, BASE, outcome, BASE, patches, config, reviewed or head)
+            "merge_base={} patches={} config={} reviewed={}{} -->").format(
+                fingerprint, head, BASE, outcome, BASE, patches, config, reviewed or head,
+                anchor_fields(findings, anchor or head, anchor_config or config, fingerprint) if findings else "")
 
 
 def comment(line, login="github-actions[bot]"):
-    return {"user": {"login": login}, "body": "<!-- gi-pre-check -->\n" + line + "\n## Pre-check: ✅ clean · no findings"}
+    return {"user": {"login": login}, "node_id": "IC_1",
+            "body": "<!-- gi-pre-check -->\n" + line + "\n## Pre-check: ✅ clean · no findings"}
 
 
 class CarryOverTest(unittest.TestCase):
@@ -288,13 +304,13 @@ class CarryOverTest(unittest.TestCase):
         elsewhere = {"user": {"login": "github-actions[bot]"}, "body": "<!-- gi-pre-check -->\ntext\n" + self.stored()}
         self.assertEqual(self.decide(self.gh(comments=[elsewhere]))[0], "run")
         # Another comment of the workflow account: one that does not start
-        # with the marker does not count, and of those that do, only the first
-        # - the one report.sh updates - counts.
+        # with the marker does not count, and of those that do, only the newest
+        # - the one report.sh updates; it retires the others - counts.
         other = {"user": {"login": "github-actions[bot]"}, "body": "Coverage\n" + self.stored()}
         self.assertEqual(self.decide(self.gh(comments=[other]))[0], "run")
         stale = comment(self.stored(outcome="invalid"))
-        self.assertEqual(self.decide(self.gh(comments=[stale, comment(self.stored())]))[0], "run")
-        self.assertEqual(self.decide(self.gh(comments=[comment(self.stored()), stale]))[0], "carry")
+        self.assertEqual(self.decide(self.gh(comments=[stale, comment(self.stored())]))[0], "carry")
+        self.assertEqual(self.decide(self.gh(comments=[comment(self.stored()), stale]))[0], "run")
 
     def test_an_api_failure_means_a_review(self):
         for route in ("repos/gi-org-pl/app/pulls/7", "repos/gi-org-pl/app/pulls/7/files?per_page=100",
@@ -386,6 +402,237 @@ class ContractsTest(unittest.TestCase):
         self.assertEqual((state["patches"], state["config"], state["reviewed"]), ("none", "none", HEAD))
         self.assertIsNone(gate.contracts.parse_state("text " + line))
         self.assertIsNone(gate.contracts.parse_state(line.replace("outcome=human", "outcome=Human")))
+
+    def test_the_findings_fingerprint_is_read_when_there_is_one(self):
+        line = state_line("e" * 64, "f" * 64, "9" * 64, findings="8" * 64)
+        state = gate.contracts.parse_state(line)
+        self.assertEqual([state[k] for k in gate.contracts.ANCHOR_FIELDS], ["8" * 64, OLD_HEAD, BASE, "9" * 64, "f" * 64])
+        for line in (state_line("e" * 64, "f" * 64, "9" * 64), state_line("e" * 64, "f" * 64, "9" * 64, findings="none")):
+            self.assertEqual({gate.contracts.parse_state(line)[k] for k in gate.contracts.ANCHOR_FIELDS}, {"none"})
+        self.assertIsNone(gate.contracts.parse_state(state_line("e" * 64, "f" * 64, "9" * 64, findings="x")))
+        # A record without its anchor is not a state line.
+        self.assertIsNone(gate.contracts.parse_state(state_line("e" * 64, "f" * 64, "9" * 64).replace(
+            " -->", " findings=" + "8" * 64 + " -->")))
+
+
+EARLIER = [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT",
+            "title": "Off-by-one in the loop"},
+           {"id": "fedcba9876543210", "severity": "non-blocking", "path": "pr.md", "line": 0, "side": "RIGHT",
+            "title": "Design comparison incomplete"}]
+
+
+def record_line(payload):
+    return gate.contracts.RECORD_PREFIX + payload + " -->"
+
+
+class RecordTest(unittest.TestCase):
+    """The record of the findings of a complete review, the third line of
+    the Pre-check comment, read back only with the fingerprint the state line
+    gives it."""
+
+    def test_a_record_reads_back_with_its_fingerprint(self):
+        payload = gate.contracts.encode_record(EARLIER)
+        fingerprint = gate.contracts.record_fingerprint(payload)
+        self.assertEqual(gate.contracts.decode_record(record_line(payload), fingerprint), EARLIER)
+        self.assertEqual(gate.contracts.decode_record(record_line(gate.contracts.encode_record([])),
+                                                      gate.contracts.record_fingerprint(gate.contracts.encode_record([]))), [])
+
+    def test_nothing_in_a_record_can_end_the_comment(self):
+        items = [dict(EARLIER[0], title="--> <b>x</b> -->", path="a-->b.ts")]
+        payload = gate.contracts.encode_record(items)
+        self.assertRegex(payload, r"^[A-Za-z0-9+/]+=*$")
+        self.assertEqual(gate.contracts.decode_record(record_line(payload), gate.contracts.record_fingerprint(payload)), items)
+
+    def test_a_record_that_does_not_match_is_not_read(self):
+        payload = gate.contracts.encode_record(EARLIER)
+        fingerprint = gate.contracts.record_fingerprint(payload)
+        other = gate.contracts.encode_record(EARLIER[:1])
+        self.assertIsNone(gate.contracts.decode_record(record_line(other), fingerprint))
+        self.assertIsNone(gate.contracts.decode_record(record_line(payload), "none"))
+        self.assertIsNone(gate.contracts.decode_record("text " + record_line(payload), fingerprint))
+        self.assertIsNone(gate.contracts.decode_record("", fingerprint))
+
+    def test_a_record_that_is_not_one_is_not_read(self):
+        def stored(data):
+            payload = __import__("base64").b64encode(__import__("zlib").compress(data)).decode()
+            return gate.contracts.decode_record(record_line(payload), gate.contracts.record_fingerprint(payload))
+        self.assertIsNone(stored(b"not json"))
+        self.assertIsNone(stored(b'[{"id": "short"}]'))
+        self.assertIsNone(stored(b'[{"id": "0123456789abcdeZ", "severity": "blocking", "path": "a", "line": 1, '
+                                 b'"side": "RIGHT", "title": "t"}]'))
+        self.assertIsNone(stored(b"[" + b" " * 300000 + b"]"))   # inflates beyond the limit
+        self.assertIsNone(gate.contracts.encode_record([dict(EARLIER[0], id="x")]))
+
+    def test_a_deeply_nested_record_is_not_read(self):
+        import base64
+        import zlib
+        for data in (b"[" * 60000 + b"]" * 60000, b"[" * 900 + b"{}" + b"]" * 900):
+            payload = base64.b64encode(zlib.compress(data, 9)).decode()
+            self.assertLessEqual(len(payload), gate.contracts.MAX_RECORD)
+            self.assertIsNone(gate.contracts.decode_record(record_line(payload), gate.contracts.record_fingerprint(payload)))
+
+    def test_a_record_too_long_to_store_is_not_written(self):
+        import random
+        rng = random.Random(1)
+        items = [dict(EARLIER[0], id="{:016x}".format(i), path="".join(rng.choice("abcdefghijklmnop/") for _ in range(390)),
+                      title="".join(rng.choice("abcdefghijklmnopqrstuvwxyz ") for _ in range(90))) for i in range(30)]
+        self.assertIsNone(gate.contracts.encode_record(items))
+
+    def test_only_a_complete_review_leaves_a_record(self):
+        import json
+        import tempfile
+        findings = [dict(EARLIER[0], body="b", inline=False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "evaluation.json")
+            for complete, expected in ((True, True), (False, False)):
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump({"complete": complete, "findings": findings}, fh)
+                with unittest.mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                    gate.contracts.main(["contracts.py", "record", path])
+                printed = out.getvalue().split()
+                self.assertEqual(bool(printed), expected)
+                if printed:
+                    self.assertEqual(printed[0], gate.contracts.record_fingerprint(printed[1]))
+                    self.assertEqual(gate.contracts.main(["contracts.py", "earlier", record_line(printed[1]), printed[0],
+                                                          os.path.join(tmp, "earlier.json")]), 0)
+                    self.assertEqual(gate.contracts.main(["contracts.py", "earlier", record_line(printed[1]), "0" * 64,
+                                                          os.path.join(tmp, "earlier.json")]), 1)
+
+
+class IncrementalTest(unittest.TestCase):
+    """A push on top of a commit whose complete review is stored gets an
+    incremental review of the changes since that commit; anything else - a
+    re-run, other settings, an incomplete or older result, a rebase, an API
+    failure - a full one, with the reason."""
+
+    def stored(self, **extra):
+        values = {"patches": "e" * 64, "fingerprint": "f" * 64, "config": gate.contracts.config_fingerprint(env()),
+                  "findings": "8" * 64}
+        values.update(extra)
+        return state_line(**values)
+
+    def gh(self, comments=None, status="ahead"):
+        routes = {"repos/gi-org-pl/app/collaborators/someone/permission": {"permission": "write"}, RUNS: runs(0),
+                  "repos/gi-org-pl/app/issues/7/comments?per_page=100":
+                      [comment(self.stored())] if comments is None else comments,
+                  "repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_HEAD, HEAD):
+                      status if isinstance(status, Exception) else {"status": status}}
+        # carry_over cannot read the pull request: never a carry-over here.
+        return FakeGitHub(routes)
+
+    def decide(self, github, **extra):
+        outputs = {}
+        verdict, reason = gate.decide(github, env(HEAD_SHA=HEAD, **extra), now=NOW, sleep=lambda _: None, outputs=outputs)
+        return verdict, outputs, reason
+
+    def test_a_push_on_top_of_a_complete_review_reviews_the_changes_since(self):
+        verdict, outputs, reason = self.decide(self.gh())
+        self.assertEqual((verdict, outputs), ("run", {"since": OLD_HEAD}))
+        self.assertIn("the changes since commit ccccccc", reason)
+
+    def test_the_same_head_builds_on_its_own_review(self):
+        # A description edit: nothing changed since the commit, the
+        # description is judged again.
+        self.assertEqual(self.decide(self.gh(status="identical"))[1], {"since": OLD_HEAD})
+
+    def test_a_rebase_or_a_force_push_reviews_everything(self):
+        for status in ("diverged", "behind"):
+            verdict, outputs, reason = self.decide(self.gh(status=status))
+            self.assertEqual((verdict, outputs), ("run", {"full": "rebased"}), status)
+            self.assertIn("rebase", reason)
+
+    def test_fallbacks(self):
+        cases = [
+            ({"RUN_ATTEMPT": "2"}, None, "rerun"),
+            ({"INCREMENTAL_MAX_LINES": "0"}, None, "off"),
+            ({"MODEL": "opus"}, None, "settings"),
+            ({"WORKFLOW_SHA": "d" * 40}, None, "settings"),
+            ({}, [comment(self.stored(findings="none"))], "incomplete"),
+            # A state line of the carry-over version: no record of findings.
+            ({}, [comment(state_line("e" * 64, "f" * 64, gate.contracts.config_fingerprint(env())))], "incomplete"),
+            ({}, [comment("<!-- gi-pre-check-state event_time=2026-12-05T10:00:00Z fingerprint={} head={} base={} "
+                          "outcome=clean -->".format("f" * 64, OLD_HEAD, BASE))], "older"),
+            ({}, [comment(self.stored(outcome="invalid", findings="none"))], "first"),
+            ({}, [comment(self.stored(outcome="skipped", findings="none"))], "first"),
+            # A run without a result after a complete review with other settings.
+            ({}, [comment(self.stored(outcome="invalid", head=HEAD, anchor=OLD_HEAD, anchor_config="7" * 64))], "settings"),
+            ({}, [], "first"),
+            ({}, [comment(self.stored(), login="someone")], "first"),
+        ]
+        for extra, comments, code in cases:
+            verdict, outputs, reason = self.decide(self.gh(comments=comments), **extra)
+            self.assertEqual((verdict, outputs), ("run", {"full": code}), (extra, code))
+            self.assertIn(gate.contracts.FULL_REASONS[code], reason)
+
+    def test_every_finished_outcome_can_be_built_on(self):
+        for outcome in ("clean", "advisory", "changes", "human"):
+            self.assertEqual(self.decide(self.gh(comments=[comment(self.stored(outcome=outcome))]))[1],
+                             {"since": OLD_HEAD}, outcome)
+
+    def test_runs_without_a_result_keep_the_last_complete_review(self):
+        # A run that did not finish or was not pre-checked (here on HEAD
+        # itself, then on an intermediate commit) keeps the anchor before it:
+        # the next push builds on the review of OLD_HEAD, and the increment
+        # spans everything since.
+        for head in (HEAD, "d" * 40):
+            for outcome in ("invalid", "skipped"):
+                stored = self.stored(outcome=outcome, head=head, anchor=OLD_HEAD)
+                self.assertEqual(self.decide(self.gh(comments=[comment(stored)]))[1], {"since": OLD_HEAD}, (head, outcome))
+        # Its outcome is never carried over.
+        carry = CarryOverTest()
+        stored = state_line(carry.patches(), gate.contracts.fingerprint(carry.pr()), gate.contracts.config_fingerprint(env()),
+                            outcome="invalid", findings="8" * 64, anchor=OLD_HEAD)
+        github = carry.gh(comments=[comment(stored)])
+        github.routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_HEAD, HEAD)] = {"status": "ahead"}
+        self.assertEqual(self.decide(github)[:2], ("run", {"since": OLD_HEAD}))
+
+    def test_an_api_failure_reviews_everything(self):
+        self.assertEqual(self.decide(self.gh(status=GitHubError("down")))[1], {"full": "unknown"})
+        github = self.gh()
+        github.routes["repos/gi-org-pl/app/issues/7/comments?per_page=100"] = GitHubError("down")
+        self.assertEqual(self.decide(github)[1], {"full": "unknown"})
+
+    def test_a_comment_someone_else_edited_is_not_built_on(self):
+        # A writer could forge an anchor or an empty record there.
+        writer = {"__typename": "User", "login": "writer"}
+        for history in (edits(writer), edits(WORKFLOW, writer), edits(None), edits(WORKFLOW, deleted=True)):
+            github = self.gh()
+            github.routes["graphql edits"] = history
+            verdict, outputs, reason = self.decide(github)
+            self.assertEqual((verdict, outputs), ("run", {"full": "edited"}), history)
+            self.assertIn("edited by someone other than the workflow", reason)
+        github = self.gh()
+        github.routes["graphql edits"] = GitHubError("down")
+        self.assertEqual(self.decide(github)[1], {"full": "unknown"})
+
+    def test_an_edited_comment_is_never_carried_over(self):
+        carry = CarryOverTest()
+        github = carry.gh()
+        github.routes["graphql edits"] = edits({"__typename": "User", "login": "writer"})
+        self.assertEqual(self.decide(github)[:2], ("run", {"full": "edited"}))
+
+    def test_a_carry_over_comes_first(self):
+        # A byte-identical head is carried over without any review.
+        carry = CarryOverTest()
+        github = carry.gh(comments=[comment(carry.stored().replace(" -->", anchor_fields(
+            "8" * 64, OLD_HEAD, gate.contracts.config_fingerprint(env()), "f" * 64) + " -->"))])
+        github.routes["repos/gi-org-pl/app/compare/{}...{}?per_page=1".format(OLD_HEAD, HEAD)] = {"status": "ahead"}
+        self.assertEqual(self.decide(github)[0], "carry")
+
+    def test_the_gate_writes_its_answer_for_the_analyse_job(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            output = os.path.join(tmp, "output")
+            fake = self.gh()
+            fake.GitHubError = GitHubError
+            with unittest.mock.patch.object(gate, "github", fake), \
+                    unittest.mock.patch.dict(os.environ, dict(env(HEAD_SHA=HEAD, GITHUB_OUTPUT=output)), clear=True), \
+                    unittest.mock.patch("sys.stdout"):
+                gate.main()
+            with open(output, encoding="utf-8") as fh:
+                text = fh.read()
+        self.assertIn("verdict=run\n", text)
+        self.assertIn("since={}\nfull_reason=\n".format(OLD_HEAD), text)
 
 
 if __name__ == "__main__":

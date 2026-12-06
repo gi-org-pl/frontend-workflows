@@ -38,6 +38,7 @@ RESULT = {
          "title": "Abort listener in `wait` is never removed",
          "body": "What: `addEventListener` without `{ once: true }`. Why: listeners pile up. Fix: remove it."},
     ],
+    "earlier_findings": [],
     "checked": ["The diff of all 10 reviewed files against `AGENTS.md` 2 and 4.4."],
     "not_checked": [],
     "qa": ["Reload in the same tab, then open a new tab: the mock session survives a reload, not a new tab.",
@@ -55,4 +56,6 @@ SCOPE = {
               "src/services/auth/client/createMockAuthClient.ts": [{"LEFT": [0, 0], "RIGHT": [1, 20]}]},
     "issues": ["gi-org-pl/mypolitics-app#206"], "figma": [], "docs": [], "repo_docs": ["AGENTS.md", "README.md"],
     "cut_sources": [], "unread_context": ["the linked document gi-org-pl/product/auth.md (it could not be read)"], "notes": [],
+    "review": {"mode": "full", "since": "", "reason": "first", "record": "", "description_changed": True, "lines": 0,
+               "files": [], "whole": [], "earlier": 0, "changed": []},
 }

@@ -5,7 +5,7 @@
   "required": [
     "head", "base", "merge_base", "patches", "fingerprint", "standards", "max_diff_lines", "diff_lines", "file_count", "unlisted", "truncated",
     "reviewed", "not_reviewed", "excluded", "excluded_lines", "safe_assets", "unreviewable", "human_paths",
-    "workflow_changes", "renamed", "hunks", "issues", "figma", "docs", "repo_docs", "cut_sources", "unread_context", "notes"
+    "workflow_changes", "renamed", "hunks", "issues", "figma", "docs", "repo_docs", "cut_sources", "unread_context", "notes", "review"
   ],
   "properties": {
     "head": { "type": "string", "maxLength": 40 },
@@ -65,6 +65,24 @@
     "repo_docs": { "type": "array", "items": { "type": "string" } },
     "cut_sources": { "type": "array", "items": { "type": "string" } },
     "unread_context": { "type": "array", "items": { "type": "string" } },
-    "notes": { "type": "array", "items": { "type": "string" } }
+    "notes": { "type": "array", "items": { "type": "string" } },
+    "review": {
+      "$comment": "What this run reviewed: the whole pull request, or (incremental) only its changes since the commit of the stored result, with the fingerprint of the record of its findings, and every file name the commits since it changed (changed). reason: why a full review (a code of contracts.FULL_REASONS), empty for an incremental one.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "since", "reason", "record", "description_changed", "lines", "files", "whole", "earlier", "changed"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["full", "incremental"] },
+        "since": { "type": "string", "maxLength": 40 },
+        "reason": { "type": "string", "enum": ["", "first", "incomplete", "older", "settings", "rerun", "off", "rebased", "large", "base", "changed", "unknown", "unreviewable", "edited"] },
+        "record": { "type": "string", "maxLength": 64 },
+        "description_changed": { "type": "boolean" },
+        "lines": { "type": "integer", "minimum": 0 },
+        "files": { "type": "array", "items": { "type": "string" } },
+        "whole": { "type": "array", "items": { "type": "string" } },
+        "earlier": { "type": "integer", "minimum": 0 },
+        "changed": { "type": "array", "items": { "type": "string" } }
+      }
+    }
   }
 }

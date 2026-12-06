@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["result", "summary", "decisions", "findings", "checked", "not_checked", "qa"],
+  "required": ["result", "summary", "decisions", "findings", "earlier_findings", "checked", "not_checked", "qa"],
   "properties": {
     "result": { "type": "string", "enum": ["passed", "changes"] },
     "summary": { "type": "string", "maxLength": 200 },
@@ -32,7 +32,21 @@
           "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },
           "title": { "type": "string", "maxLength": 90 },
           "body": { "type": "string", "maxLength": 3000 },
-          "inline": { "type": "boolean" }
+          "inline": { "type": "boolean" },
+          "earlier_id": { "type": "string", "maxLength": 16 }
+        }
+      }
+    },
+    "earlier_findings": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status"],
+        "properties": {
+          "id": { "type": "string", "maxLength": 16 },
+          "status": { "type": "string", "enum": ["fixed", "open"] }
         }
       }
     },

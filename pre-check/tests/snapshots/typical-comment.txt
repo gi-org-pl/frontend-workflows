@@ -3,6 +3,8 @@
 
 Adds the auth session at the root of the app\: types, an `AuthClient` interface, a session\-storage stand\-in client and `useAuthSession`\. Nothing is drawn yet\.
 
+Full review of the pull request.
+
 Not clean: some linked context was not read in full (see Scope below).
 
 **Findings**

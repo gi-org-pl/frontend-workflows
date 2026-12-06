@@ -2,7 +2,17 @@
 # Integration test of report.sh against a fake gh: the exit status of every
 # mode, which is the contract of the required check, and what gets published.
 # Run: bash pre-check/tests/test_report.sh
+#
+# Linux only (the ci workflow, or WSL): report.sh reads the Pre-check comment
+# and resolves threads through Python (context/stored.py, review/resolve.py),
+# which calls `gh` - and a Windows Python cannot run the fake gh, a bash
+# script. Under Git Bash on Windows the test says so and stops.
 set -uo pipefail
+
+if [ "$(uname -s | cut -c1-5)" = MINGW ] || [ "$(uname -s | cut -c1-6)" = MSYS_N ]; then
+  echo "SKIPPED: test_report.sh needs Linux (the ci workflow, or WSL); a Windows Python cannot run the fake gh."
+  exit 0
+fi
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
@@ -18,17 +28,37 @@ case "$args" in
     if [ -n "${FAKE_HEAD_AFTER_LABEL:-}" ] && grep -q "issues/1/labels -f" "$FAKE_LOG"; then head=$FAKE_HEAD_AFTER_LABEL; fi
     jq -n --arg h "$head" --arg b "$FAKE_BASE" --arg body "${FAKE_BODY:-}" --argjson d "${FAKE_DRAFT:-false}" \
       --argjson n "${FAKE_CHANGED:-1}" '{head: {sha: $h}, base: {sha: $b, repo: {full_name: "gi-org-pl/x"}}, draft: $d, body: $body, changed_files: $n}' ;;
-  # The second line of the Pre-check comment, from FAKE_STORED: "head outcome
-  # fingerprint base [merge_base patches config reviewed]".
-  *"issues/1/comments?per_page=100"*"split("*)
+  # The comments, as context/stored.py reads them: the Pre-check comment is
+  # FAKE_COMMENT, or a stand-in, with the state line from FAKE_STORED ("head
+  # outcome fingerprint base [merge_base patches config reviewed [findings
+  # [anchor]]]"; a findings fingerprint comes with the anchor fields, the
+  # anchor being the head by default) and FAKE_RECORD as its third line.
+  "api --paginate repos/gi-org-pl/x/issues/1/comments?per_page=100")
+    state=""
     if [ -n "${FAKE_STORED:-}" ]; then
-      read -r h o f b m p c r <<< "$FAKE_STORED"
-      echo "<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r} -->"
+      read -r h o f b m p c r x a <<< "$FAKE_STORED"
+      anchor=""
+      if [ -n "$x" ] && [ "$x" != none ]; then anchor=" anchor=${a:-$h} anchor_merge_base=$m anchor_config=$c anchor_fingerprint=$f"; fi
+      state="<!-- gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$f head=$h base=$b outcome=$o${m:+ merge_base=$m patches=$p config=$c reviewed=$r}${x:+ findings=$x}$anchor -->"
+    fi
+    if [ -n "${FAKE_COMMENT:-}" ]; then
+      body=$(printf '%s\n' "$FAKE_COMMENT" | awk -v s="$state" 'NR == 2 && s != "" && /^<!-- gi-pre-check-state / { print s; next } { print }')
+    elif [ -n "$state" ]; then
+      body=$(printf '%s\n%s\n%s## Pre-check: stored\n' "<!-- gi-pre-check -->" "$state" "${FAKE_RECORD:+$FAKE_RECORD
+}")
     else
-      echo ""
-    fi ;;
+      body=""
+    fi
+    # FAKE_OLDER: the body of an older marker comment (id 41, node IC_0)
+    # before it, as after a retirement that could not be written.
+    jq -n --arg body "$body" --arg older "${FAKE_OLDER:-}"       '[if $older != "" then {id: 41, node_id: "IC_0", user: {login: "github-actions[bot]"}, body: $older} else empty end,
+        if $body != "" then {id: 42, node_id: "IC_1", user: {login: "github-actions[bot]"}, body: $body} else empty end]' ;;
+  # Its edit history: the workflow's own edits unless FAKE_EDITS says else.
+  *"api graphql"*"userContentEdits"*)
+    editor=${FAKE_EDITOR:-'{"__typename":"Bot","login":"github-actions"}'}
+    if [[ "$args" == *"id=IC_0"* ]]; then editor=${FAKE_EDITOR_OLDER:-'{"__typename":"Bot","login":"github-actions"}'}; fi
+    echo "{\"data\":{\"node\":{\"author\":{\"__typename\":\"Bot\",\"login\":\"github-actions\"},\"lastEditedAt\":\"2026-10-21T10:00:00Z\",\"editor\":$editor,\"userContentEdits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"deletedAt\":null,\"editor\":$editor}]}}}}" ;;
   *"issues/1/comments?per_page=100"*"| .id") echo "${FAKE_COMMENT_ID:-}" ;;
-  *"issues/comments/"*"--jq .body"*) printf '%s\n' "${FAKE_COMMENT:-}" ;;
   *"compare/"*"merge_base_commit"*) echo "${FAKE_MERGE_BASE-$MB}" ;;
   *"pulls/1/files?per_page=100"*) cat "${FAKE_FILES:-$FILES}" ;;
   *"git/trees/"*"recursive=1"*) cat "${FAKE_TREE:-$TREE}" ;;
@@ -41,6 +71,8 @@ case "$args" in
   *"pulls/"*" --jq .head.sha"*) echo "$FAKE_HEAD" ;;
   *"check-runs/"*" --jq .name"*) echo "frontend-pre-check / review" ;;
   *"api graphql"*"mergeQueue"*) echo "${FAKE_QUEUE:-}" ;;
+  *"api graphql"*"resolveReviewThread"*) echo "{}" ;;
+  *"api graphql"*"reviewThreads"*) echo "${FAKE_THREADS:-}" ;;
   *"commits/"*"/check-runs"*) echo "$FAKE_CHECK" ;;
   *"--input -"*) cat > /dev/null ;;
 esac
@@ -92,7 +124,7 @@ posted_has() { grep -q -- "$1" "$FAKE_POSTED" 2> /dev/null; }
 labelled() { grep -q -- "labels\[\]=$1" "$FAKE_LOG"; }
 
 decisions='{"data_structures":[],"state":[],"api_contracts":[],"ux_behaviours":[],"new_dependencies":[],"architecture":[]}'
-mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
+mk_result() { echo "{\"result\":\"passed\",\"summary\":\"s\",\"decisions\":$decisions,\"findings\":$1,\"earlier_findings\":${2:-[]},\"checked\":[],\"not_checked\":[],\"qa\":[]}" > "$T/result.json"; }
 echo '{"body": "", "draft": false}' > "$T/pr.json"
 FP=$(python3 "$HERE/contracts.py" fingerprint "$T/pr.json")
 PATCHES=$(python3 "$HERE/contracts.py" patches "$FILES" 1 "$TREE")
@@ -100,7 +132,8 @@ cat > "$T/scope.json" << EOF
 {"head":"$HEAD_SHA","base":"$BASE_SHA","merge_base":"$MB","patches":"$PATCHES","fingerprint":"$FP","standards":"$HEAD_SHA","reviewed":["src/a.ts"],"file_count":1,"diff_lines":3,
  "max_diff_lines":3000,"unlisted":0,"truncated":false,"not_reviewed":[],"excluded":[],"excluded_lines":0,"safe_assets":[],
  "unreviewable":[],"human_paths":[],"workflow_changes":[],"renamed":[],"issues":[],"figma":[],"docs":[],
- "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]}}
+ "repo_docs":[],"cut_sources":[],"unread_context":[],"notes":[],"hunks":{"src/a.ts":[{"LEFT":[1,3],"RIGHT":[1,4]}]},
+ "review":{"mode":"full","since":"","reason":"first","record":"","description_changed":true,"lines":0,"files":[],"whole":[],"earlier":0,"changed":[]}}
 EOF
 report() { RESULT_FILE="$T/result.json" SCOPE_FILE="$T/scope.json" COVERAGE=full bash "$HERE/report.sh" report; }
 
@@ -204,7 +237,9 @@ posted_has "## Pre-check: ❌ not finished · the reviewer did not complete" || 
 mk_result '[]'
 older="EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT=$FP RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 check "the newest event publishes and records its time" 0 env EVENT_TIME=2026-10-21T10:05:00Z FINGERPRINT="$FP" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
-posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$HEAD_SHA -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
+posted_has "gi-pre-check-state event_time=2026-10-21T10:05:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$HEAD_SHA findings=[0-9a-f]\{64\} anchor=$HEAD_SHA anchor_merge_base=$MB anchor_config=$CONFIG anchor_fingerprint=$FP -->" || { echo "FAIL state marker"; failures=$((failures + 1)); }
+# A complete review leaves the record of its findings as the third line.
+sed -n 3p "$FAKE_POSTED" | grep -q "^<!-- gi-pre-check-findings [A-Za-z0-9+/=]* -->$" || { echo "FAIL record line"; failures=$((failures + 1)); }
 [ "$(sed -n 1p "$FAKE_POSTED")" = "<!-- gi-pre-check -->" ] || { echo "FAIL marker not first"; failures=$((failures + 1)); }
 check "an older publisher after a newer one, same head, same text: superseded" 1 env FAKE_PUBLISHED_TIME=2026-10-21T10:05:00Z bash -c "$older"
 if grep -q "comments -F\|comments/.* -F\|labels" "$FAKE_LOG" || [ -e "$FAKE_POSTED" ]; then echo "FAIL superseded run wrote"; failures=$((failures + 1)); fi
@@ -271,7 +306,7 @@ carry() { # outcome, then env assignments
     FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD $stored_outcome $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" "$@" bash "$HERE/report.sh" carry
 }
 check "carry: a stored clean result passes on the new head" 0 carry clean
-posted_has "gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$OLD_HEAD -->" || { echo "FAIL carried state line"; failures=$((failures + 1)); }
+posted_has "gi-pre-check-state event_time=2026-10-21T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=clean merge_base=$MB patches=$PATCHES config=$CONFIG reviewed=$OLD_HEAD findings=none -->" || { echo "FAIL carried state line"; failures=$((failures + 1)); }
 posted_has "Carried over to \`aaaaaaa\` without a new review" || { echo "FAIL carried note"; failures=$((failures + 1)); }
 posted_has "Stored summary." || { echo "FAIL carried comment lost its content"; failures=$((failures + 1)); }
 [ "$(grep -c "gi-pre-check-state" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two state lines"; failures=$((failures + 1)); }
@@ -299,8 +334,146 @@ check "carry: \"Re-run failed jobs\" of a carried-over result does not pass agai
 grep -q 'Use "Re-run all jobs"' "$T/out" || { echo "FAIL re-run hint"; failures=$((failures + 1)); }
 [ ! -e "$FAKE_POSTED" ] || { echo "FAIL a re-run carried over"; failures=$((failures + 1)); }
 check "carry: a mode changed at the head after the gate is not carried over" 1 carry clean FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_TREE="$EXEC_TREE"
-check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_COMMENT_ID=""
+check "carry: a Pre-check comment that cannot be read is not carried over" 1 carry clean FAKE_FAIL="api --paginate repos/gi-org-pl/x/issues/1/comments?per_page=100"
+check "carry: a Pre-check comment someone else edited is not carried over" 1 carry clean FAKE_EDITOR='{"__typename":"User","login":"writer"}'
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL carried an edited comment"; failures=$((failures + 1)); }
 check "publish: a carry-over dispatches" 0 env GATE=success VERDICT=carry ANALYSE=skipped EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 FAKE_COMMENT="$STORED_COMMENT" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD" bash "$HERE/report.sh" publish
+
+# Incremental review: the result of the changes since OLD_HEAD is combined
+# with the findings of the stored result of OLD_HEAD, read back from the record
+# in the Pre-check comment - only while that is still the result the review
+# was built on.
+echo '{"complete": true, "findings": [{"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT", "title": "old bug", "body": "b", "inline": false}]}' > "$T/earlier-evaluation.json"
+read -r RECORD_HASH RECORD_PAYLOAD < <(python3 "$HERE/contracts.py" record "$T/earlier-evaluation.json" | tr -d '\r')
+RECORD_LINE="<!-- gi-pre-check-findings $RECORD_PAYLOAD -->"
+jq --arg since "$OLD_HEAD" --arg record "$RECORD_HASH" '.review = {mode: "incremental", since: $since, reason: "", record: $record, description_changed: false, lines: 3, files: ["src/a.ts"], whole: [], earlier: 1, changed: ["src/a.ts"]}' "$T/scope.json" > "$T/inc-scope.json"
+incremental() { # env assignments
+  env FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" FAKE_RECORD="$RECORD_LINE" EVENT_TIME=2026-10-21T10:00:00Z "$@" \
+    bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/inc-scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+}
+mk_result '[]'
+check "incremental: an earlier blocking finding not reported fixed keeps the check red" 1 incremental
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+posted_has 'Reviewed the changes since `ccccccc`' || { echo "FAIL incremental mode line"; failures=$((failures + 1)); }
+posted_has "Carried forward from an earlier review" || { echo "FAIL earlier finding not carried forward"; failures=$((failures + 1)); }
+labelled "pre-check: changes" || { echo "FAIL incremental changes label"; failures=$((failures + 1)); }
+posted_has "reviewed=$HEAD_SHA findings=[0-9a-f]\{64\} anchor=$HEAD_SHA " || { echo "FAIL incremental result left no record"; failures=$((failures + 1)); }
+sed -n 3p "$FAKE_POSTED" | grep -q "^<!-- gi-pre-check-findings " || { echo "FAIL incremental record line"; failures=$((failures + 1)); }
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "incremental: an earlier finding reported fixed is gone, and the result passes" 0 incremental
+labelled "pre-check: clean" || { echo "FAIL fixed earlier finding still counted"; failures=$((failures + 1)); }
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+posted_has 'Fixed since `ccccccc` (1)' || { echo "FAIL fixed list"; failures=$((failures + 1)); }
+mk_result '[{"severity":"non-blocking","path":"src/a.ts","title":"old bug, moved","body":"b","inline":false,"earlier_id":"0123456789abcdef"}]'
+check "incremental: an earlier blocking finding given again as minor still blocks" 1 incremental
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "incremental: a stored result of another head publishes nothing" 1 incremental FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published over another stored result"; failures=$((failures + 1)); }
+if grep -q "labels -f" "$FAKE_LOG"; then echo "FAIL labelled over another stored result"; failures=$((failures + 1)); fi
+check "incremental: another record publishes nothing" 1 incremental FAKE_RECORD="<!-- gi-pre-check-findings QUJD -->"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published with another record"; failures=$((failures + 1)); }
+check "incremental: a stored result without a record publishes nothing" 1 incremental FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD none"
+check "incremental: an unreadable Pre-check comment publishes nothing" 1 incremental FAKE_FAIL="issues/1/comments?per_page=100"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published without the stored result"; failures=$((failures + 1)); }
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+STORED_WITH_RECORD=$(printf '%s\n' "$STORED_COMMENT" | sed "2a\\
+$RECORD_LINE")
+check "carry: the record of the findings goes with the carried-over result" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+  FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" bash "$HERE/report.sh" carry
+# Re-anchored to the carried head.
+posted_has "reviewed=$OLD_HEAD findings=$RECORD_HASH anchor=$HEAD_SHA anchor_merge_base=$MB anchor_config=$CONFIG anchor_fingerprint=$FP -->" || { echo "FAIL carried findings fingerprint"; failures=$((failures + 1)); }
+[ "$(sed -n 3p "$FAKE_POSTED")" = "$RECORD_LINE" ] || { echo "FAIL carried record line"; failures=$((failures + 1)); }
+[ "$(grep -c "gi-pre-check-findings" "$FAKE_POSTED")" = 1 ] || { echo "FAIL carried comment has two records"; failures=$((failures + 1)); }
+check "carry: a record that does not match is dropped" 0 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+  FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $(printf '7%.0s' $(seq 64))" bash "$HERE/report.sh" carry
+posted_has "reviewed=$OLD_HEAD findings=none -->" || { echo "FAIL mismatching record carried"; failures=$((failures + 1)); }
+
+# A run that ends without a result keeps the anchor - the last complete
+# review and the record of its findings - so that the next push still builds
+# on it; its own outcome stays one that fails and is never built on as such.
+COMPLETE="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH"
+kept_anchor() { # what the run must have written
+  posted_has "outcome=$1 .* findings=$RECORD_HASH anchor=$OLD_HEAD anchor_merge_base=$MB anchor_config=$CONFIG anchor_fingerprint=$FP -->" \
+    && [ "$(sed -n 3p "$FAKE_POSTED")" = "$RECORD_LINE" ]
+}
+check "no result: an unfinished run keeps the anchor and fails" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$COMPLETE" FAKE_RECORD="$RECORD_LINE" REASON=failed bash "$HERE/report.sh" error
+kept_anchor invalid || { echo "FAIL unfinished run lost the anchor"; failures=$((failures + 1)); }
+posted_has "## Pre-check: ❌ not finished" || { echo "FAIL unfinished headline"; failures=$((failures + 1)); }
+if labelled "pre-check:"; then echo "FAIL unfinished run labelled"; failures=$((failures + 1)); fi
+check "no result: a skipped run keeps the anchor and fails" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$COMPLETE" FAKE_RECORD="$RECORD_LINE" SKIP_REASON="the pull request is a draft." bash "$HERE/report.sh" notchecked
+kept_anchor skipped || { echo "FAIL skipped run lost the anchor"; failures=$((failures + 1)); }
+check "no result: the next run without a result keeps it again" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$HEAD_SHA invalid $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH $OLD_HEAD" FAKE_RECORD="$RECORD_LINE" REASON=failed bash "$HERE/report.sh" error
+kept_anchor invalid || { echo "FAIL second run without a result lost the anchor"; failures=$((failures + 1)); }
+check "no result: a record that does not match is not kept" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$COMPLETE" FAKE_RECORD="<!-- gi-pre-check-findings QUJD -->" REASON=failed bash "$HERE/report.sh" error
+posted_has "findings=none -->" || { echo "FAIL mismatching record kept"; failures=$((failures + 1)); }
+if posted_has "gi-pre-check-findings"; then echo "FAIL mismatching record line kept"; failures=$((failures + 1)); fi
+check "no result: without a complete review before there is nothing to keep" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$OLD_HEAD clean $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD none" REASON=failed bash "$HERE/report.sh" error
+posted_has "findings=none -->" || { echo "FAIL anchor without a record"; failures=$((failures + 1)); }
+check "no result: a moved base that changed the diff keeps the earlier anchor, not this run's result" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_STORED="$COMPLETE" FAKE_RECORD="$RECORD_LINE" FAKE_BASE=$NEW_BASE FAKE_MERGE_BASE=$NEW_BASE FAKE_FILES="$OTHER_FILES" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+kept_anchor invalid || { echo "FAIL not-current run did not keep the earlier anchor"; failures=$((failures + 1)); }
+check "no result: a review event does not pass on a kept anchor" 1 recheck FAKE_STORED="$HEAD_SHA invalid $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH $OLD_HEAD"
+check "no result: a carry-over of it is refused" 1 env EVENT_TIME=2026-10-21T10:00:00Z FINGERPRINT="$FP" CARRY_PATCHES="$PATCHES" CARRY_BASE="$BASE_SHA" FAKE_COMMENT_ID=42 \
+  FAKE_COMMENT="$STORED_WITH_RECORD" FAKE_STORED="$OLD_HEAD invalid $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" bash "$HERE/report.sh" carry
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL carried a run without a result"; failures=$((failures + 1)); }
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "no result: the next incremental review builds on the kept anchor" 0 incremental FAKE_STORED="$HEAD_SHA invalid $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH $OLD_HEAD"
+posted_has "outcome=clean .* anchor=$HEAD_SHA " || { echo "FAIL review after a kept anchor"; failures=$((failures + 1)); }
+
+# A Pre-check comment someone else edited is not trusted (context/stored.py):
+# a writer could forge a passing outcome, an anchor or an empty record there.
+WRITER='{"__typename":"User","login":"writer"}'
+check "edited: a forged stored outcome never passes a review event" 1 recheck FAKE_EDITOR="$WRITER" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "edited: the same comment from the workflow alone passes" 0 recheck FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "edited: an unknown editor counts as edited" 1 recheck FAKE_EDITOR=null FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "edited: an incremental review on an edited comment publishes nothing" 1 incremental FAKE_EDITOR="$WRITER"
+[ ! -e "$FAKE_POSTED" ] || { echo "FAIL published on an edited comment"; failures=$((failures + 1)); }
+check "edited: a run without a result keeps no anchor from it, and retires it" 1 env EVENT_TIME=2026-10-21T10:00:00Z FAKE_COMMENT_ID=42 FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" FAKE_RECORD="$RECORD_LINE" REASON=failed bash "$HERE/report.sh" error
+posted_has "findings=none -->" || { echo "FAIL anchor kept from an edited comment"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL edited comment not retired"; failures=$((failures + 1)); }
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL no new comment after retiring"; failures=$((failures + 1)); }
+mk_result '[]'
+check "edited: a new result goes into a new comment" 0 env FAKE_COMMENT_ID=42 FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL result written into an edited comment"; failures=$((failures + 1)); }
+check "edited: the workflow's own comment is updated in place" 0 env FAKE_COMMENT_ID=42 FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+if grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL a trusted comment was replaced"; failures=$((failures + 1)); fi
+# Two marker comments (a retirement that could not be written): the newest is
+# the Pre-check comment; every other one is retired.
+STALE=$(printf '%s\n%s\n%s' "<!-- gi-pre-check -->" "<!-- gi-pre-check-state event_time=2026-10-20T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=changes -->" "## Pre-check: stale")
+check "two comments: the newest one's stored result counts, not the older one" 0 recheck FAKE_OLDER="$STALE" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "two comments: an edited newest one is not replaced by an older one" 1 recheck FAKE_OLDER="$STALE" FAKE_EDITOR="$WRITER" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "two comments: the result updates the newest and retires the older" 0 env FAKE_OLDER="$STALE" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/41" "$FAKE_LOG" || { echo "FAIL older comment not retired"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL newest comment not updated"; failures=$((failures + 1)); }
+if grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL a third comment was created"; failures=$((failures + 1)); fi
+check "two comments: an edited older one is retired too" 0 env FAKE_OLDER="$STALE" FAKE_EDITOR_OLDER="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/41" "$FAKE_LOG" || { echo "FAIL edited older comment not retired"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL trusted newest comment not updated"; failures=$((failures + 1)); }
+check "two comments: both edited, both retired and a new one written" 0 env FAKE_OLDER="$STALE" FAKE_EDITOR_OLDER="$WRITER" FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+[ "$(grep -c -- "-X PATCH repos/gi-org-pl/x/issues/comments/4[12] " "$FAKE_LOG")" = 2 ] || { echo "FAIL edited comments not both retired"; failures=$((failures + 1)); }
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL no new comment after retiring both"; failures=$((failures + 1)); }
+
+# The inline threads of fixed findings: only the workflow's own threads of a
+# finding in the fixed set that nobody else replied to (review/resolve.py, run
+# by a Linux Python only: a Windows Python does not run the fake gh).
+if [ "$(uname -s | cut -c1-5)" != MINGW ]; then
+  bot='{"author":{"__typename":"Bot","login":"github-actions"},"body":"x <!-- gi-pre-check-finding 0123456789abcdef -->"}'
+  person='{"author":{"__typename":"User","login":"someone"},"body":"I do not think so."}'
+  FAKE_THREADS=$(printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[%s,%s]}}}}}' \
+    "{\"id\":\"T_bot\",\"isResolved\":false,\"comments\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[$bot]}}" \
+    "{\"id\":\"T_replied\",\"isResolved\":false,\"comments\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[$bot,$person]}}")
+  export FAKE_THREADS
+  mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+  check "fixed: the workflow's own thread of the fixed finding is resolved" 0 incremental
+  grep -q "resolveReviewThread.*thread=T_bot\|thread=T_bot.*resolveReviewThread" "$FAKE_LOG" || { echo "FAIL thread of the fixed finding not resolved"; failures=$((failures + 1)); }
+  if grep -q "thread=T_replied" "$FAKE_LOG"; then echo "FAIL a thread with a reply was resolved"; failures=$((failures + 1)); fi
+  mk_result '[]'
+  check "fixed: nothing is resolved while the finding is open" 1 incremental
+  if grep -q "resolveReviewThread" "$FAKE_LOG"; then echo "FAIL resolved an open finding's thread"; failures=$((failures + 1)); fi
+  mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+  check "fixed: a failure to resolve does not change the check" 0 incremental FAKE_FAIL="resolveReviewThread"
+  unset FAKE_THREADS
+fi
 
 # The review job's dispatch (report.sh publish) for every way the gate and the
 # analysis can end.

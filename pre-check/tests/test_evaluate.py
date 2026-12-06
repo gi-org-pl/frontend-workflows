@@ -17,7 +17,7 @@ CATEGORIES = ["data_structures", "state", "api_contracts", "ux_behaviours", "new
 
 def result(findings=(), **extra):
     data = {"result": "passed", "summary": "s", "decisions": {k: [] for k in CATEGORIES}, "findings": list(findings),
-            "checked": [], "not_checked": [], "qa": []}
+            "earlier_findings": [], "checked": [], "not_checked": [], "qa": []}
     data.update(extra)
     return data
 
@@ -28,18 +28,24 @@ def finding(severity="non-blocking", title="t", body="b", **extra):
     return data
 
 
+def full_review(reason="first"):
+    return {"mode": "full", "since": "", "reason": reason, "record": "", "description_changed": True, "lines": 0,
+            "files": [], "whole": [], "earlier": 0, "changed": []}
+
+
 def scope(**extra):
     data = {"head": "a" * 40, "base": "b" * 40, "merge_base": "b" * 40, "patches": "e" * 64, "fingerprint": "f" * 64, "standards": "c" * 40, "max_diff_lines": 3000, "diff_lines": 10,
             "file_count": 1, "unlisted": 0, "truncated": False, "reviewed": ["src/a.ts"], "not_reviewed": [],
             "excluded": [], "excluded_lines": 0, "safe_assets": [], "unreviewable": [], "human_paths": [],
             "workflow_changes": [], "renamed": [], "hunks": {"src/a.ts": [{"LEFT": [1, 5], "RIGHT": [1, 9]}]},
-            "issues": [], "figma": [], "docs": [], "repo_docs": [], "cut_sources": [], "unread_context": [], "notes": []}
+            "issues": [], "figma": [], "docs": [], "repo_docs": [], "cut_sources": [], "unread_context": [], "notes": [],
+            "review": full_review()}
     data.update(extra)
     return data
 
 
-def outcome(res, sc=None, coverage="full"):
-    return evaluate.evaluate(res, sc or scope(), coverage, RESULT_SCHEMA, SCOPE_SCHEMA)
+def outcome(res, sc=None, coverage="full", earlier=None):
+    return evaluate.evaluate(res, sc or scope(), coverage, RESULT_SCHEMA, SCOPE_SCHEMA, earlier)
 
 
 class OutcomeStatesTest(unittest.TestCase):
@@ -160,6 +166,158 @@ class VerdictTest(unittest.TestCase):
                 fh.write("[]")
             evaluate.main(["evaluate.py", "check-output", ev, comment, inline])
             self.assertEqual(contracts.load(ev)["outcome"], "human")
+
+
+SINCE = "c" * 40
+EARLIER_BLOCKING = {"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT",
+                    "title": "Off-by-one in the loop"}
+EARLIER_MINOR = {"id": "fedcba9876543210", "severity": "non-blocking", "path": "pr.md", "line": 0, "side": "RIGHT",
+                 "title": "Design comparison incomplete"}
+
+
+def incremental_scope(**extra):
+    review = {"mode": "incremental", "since": SINCE, "reason": "", "record": "8" * 64, "description_changed": True,
+              "lines": 4, "files": ["src/a.ts"], "whole": [], "earlier": 2, "changed": ["src/a.ts"]}
+    return scope(review=review, **extra)
+
+
+def status(identifier, state):
+    return {"id": identifier, "status": state}
+
+
+class IncrementalOutcomeTest(unittest.TestCase):
+    """An incremental review combined with the findings of the review it
+    builds on: what is not reported fixed stays, an earlier blocking finding
+    keeps blocking, and the new findings count as in a full review."""
+
+    def evaluate(self, res, earlier=(EARLIER_BLOCKING, EARLIER_MINOR), coverage="full", sc=None):
+        return outcome(res, sc or incremental_scope(), coverage, [dict(e) for e in earlier])
+
+    def ids(self, evaluation):
+        return sorted(f["id"] for f in evaluation["findings"])
+
+    def test_earlier_findings_not_reported_fixed_are_carried_forward(self):
+        # The reviewer says nothing about them: they still count.
+        evaluation = self.evaluate(result())
+        self.assertEqual((evaluation["outcome"], evaluation["blocking"], evaluation["advisory"]), ("changes", 1, 1))
+        carried = [f for f in evaluation["findings"] if f.get("carried")]
+        self.assertEqual(sorted(f["id"] for f in carried), sorted([EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]]))
+        self.assertIn("`ccccccc`", carried[0]["body"])
+        self.assertEqual([f.get("line") for f in carried], [2, None])
+        self.assertEqual(evaluation["fixed"], [])
+        # Reported open: the same.
+        open_ = self.evaluate(result(earlier_findings=[status(EARLIER_BLOCKING["id"], "open")]))
+        self.assertEqual(open_["outcome"], "changes")
+
+    def test_fixed_earlier_findings_are_dropped_and_listed(self):
+        res = result(earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed"), status(EARLIER_MINOR["id"], "fixed")])
+        evaluation = self.evaluate(res)
+        self.assertEqual((evaluation["outcome"], evaluation["findings"]), ("clean", []))
+        self.assertEqual([e["id"] for e in evaluation["fixed"]], [EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]])
+        evaluation = self.evaluate(result(earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed")]))
+        self.assertEqual((evaluation["outcome"], self.ids(evaluation)), ("advisory", [EARLIER_MINOR["id"]]))
+
+    def test_a_finding_given_again_keeps_its_id_and_an_earlier_blocker_keeps_blocking(self):
+        again = finding("non-blocking", title="Off-by-one, moved", line=7, earlier_id=EARLIER_BLOCKING["id"])
+        evaluation = self.evaluate(result([again], earlier_findings=[status(EARLIER_MINOR["id"], "fixed")]))
+        self.assertEqual(evaluation["outcome"], "changes")
+        [kept] = evaluation["findings"]
+        self.assertEqual((kept["id"], kept["severity"], kept["line"], kept["title"]),
+                         (EARLIER_BLOCKING["id"], "blocking", 7, "Off-by-one, moved"))
+        self.assertNotIn("earlier_id", kept)
+        self.assertFalse(kept.get("carried"))
+        # Given again and also called fixed: it is still open.
+        evaluation = self.evaluate(result([again], earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed")]),
+                                   earlier=[EARLIER_BLOCKING])
+        self.assertEqual((evaluation["outcome"], evaluation["fixed"]), ("changes", []))
+
+    def test_an_earlier_minor_finding_may_become_blocking(self):
+        again = finding("blocking", earlier_id=EARLIER_MINOR["id"])
+        self.assertEqual(self.evaluate(result([again]), earlier=[EARLIER_MINOR])["outcome"], "changes")
+
+    def test_new_findings_count_as_in_a_full_review(self):
+        res = result([finding("blocking", title="New bug")], earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed"),
+                                                                               status(EARLIER_MINOR["id"], "fixed")])
+        evaluation = self.evaluate(res)
+        self.assertEqual((evaluation["outcome"], evaluation["blocking"]), ("changes", 1))
+        self.assertEqual(evaluation["findings"][0]["id"], evaluate.fingerprint(finding("blocking", title="New bug")))
+
+    def test_ids_that_are_not_earlier_findings_count_for_nothing(self):
+        # An unknown id neither fixes nor replaces anything.
+        res = result([finding(earlier_id="9999999999999999")],
+                     earlier_findings=[status("9999999999999999", "fixed"), status("not-an-id", "fixed")])
+        evaluation = self.evaluate(res, earlier=[EARLIER_BLOCKING])
+        self.assertEqual(evaluation["outcome"], "changes")
+        self.assertEqual(len(evaluation["findings"]), 2)
+        self.assertNotEqual(evaluation["findings"][0]["id"], "9999999999999999")
+
+    def test_without_the_earlier_findings_nothing_is_decided(self):
+        self.assertEqual(outcome(result(), incremental_scope())["outcome"], "invalid")
+        self.assertEqual(self.evaluate(result(), earlier=[{"id": "x"}])["outcome"], "invalid")
+
+    def test_the_scope_rules_still_apply_to_the_whole_pull_request(self):
+        res = result(earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed"), status(EARLIER_MINOR["id"], "fixed")])
+        sc = incremental_scope(workflow_changes=[".github/workflows/ci.yml"])
+        self.assertEqual(self.evaluate(res, sc=sc)["outcome"], "human")
+        self.assertEqual(self.evaluate(res, coverage="partial")["outcome"], "human")
+
+    def test_fixed_counts_only_when_what_it_is_about_changed(self):
+        # Regression of the security review: "fixed" rested on the reviewer's
+        # word alone (and now resolves the thread).
+        both_fixed = result(earlier_findings=[status(EARLIER_BLOCKING["id"], "fixed"), status(EARLIER_MINOR["id"], "fixed")])
+        cases = [
+            # (files changed since, description changed) -> ids still open
+            ((["src/a.ts"], True), []),
+            (([], True), [EARLIER_BLOCKING["id"]]),            # a description-only edit never drops a code finding
+            ((["src/a.ts"], False), [EARLIER_MINOR["id"]]),    # the description did not change
+            ((["src/other.ts"], False), sorted([EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]])),
+        ]
+        for (changed, description_changed), still_open in cases:
+            sc = incremental_scope()
+            sc["review"].update(changed=changed, description_changed=description_changed)
+            evaluation = self.evaluate(both_fixed, sc=sc)
+            self.assertEqual(self.ids(evaluation), still_open, (changed, description_changed))
+            self.assertEqual(sorted(e["id"] for e in evaluation["fixed"]),
+                             sorted({EARLIER_BLOCKING["id"], EARLIER_MINOR["id"]} - set(still_open)))
+            for f in evaluation["findings"]:
+                self.assertIn("nothing it is about changed", f["body"])
+        sc = incremental_scope()
+        sc["review"].update(changed=[], description_changed=True)
+        self.assertEqual(self.evaluate(both_fixed, sc=sc)["outcome"], "changes")
+
+    def test_a_new_finding_at_the_place_and_title_of_an_earlier_one_is_that_finding(self):
+        same = finding("non-blocking", title="Off-by-one in the loop", line=2)
+        earlier = dict(EARLIER_BLOCKING, id=evaluate.fingerprint(same))
+        evaluation = self.evaluate(result([same]), earlier=[earlier])
+        self.assertEqual([(f["id"], f["severity"], bool(f.get("carried"))) for f in evaluation["findings"]],
+                         [(earlier["id"], "blocking", False)])
+        self.assertEqual(evaluation["outcome"], "changes")
+
+    def test_a_full_review_ignores_earlier_ids(self):
+        evaluation = outcome(result([finding(earlier_id=EARLIER_BLOCKING["id"])]))
+        self.assertNotIn("earlier_id", evaluation["findings"][0])
+        self.assertEqual(evaluation["findings"][0]["id"], evaluate.fingerprint(finding()))
+
+
+class CompleteTest(unittest.TestCase):
+    """Only a complete review leaves a record a later one may build on."""
+
+    def test_complete_review(self):
+        self.assertTrue(outcome(result([finding("blocking")]))["complete"])
+        self.assertTrue(outcome(result(), scope(reviewed=[]), coverage="none")["complete"])
+
+    def test_incomplete_reviews(self):
+        self.assertFalse(outcome(result(), coverage="partial")["complete"])
+        self.assertFalse(outcome(result(), scope(truncated=True))["complete"])
+        self.assertFalse(outcome(result(), scope(cut_sources=["the description"]))["complete"])
+        self.assertFalse(outcome(result([finding(title=str(i)) for i in range(31)]))["complete"])
+        self.assertFalse(outcome({"withheld": True})["complete"])
+        self.assertFalse(outcome(result(summary="password = hunter2hunter2x"))["complete"])
+        self.assertFalse(outcome({"result": "bogus"})["complete"])
+
+    def test_a_path_rule_does_not_make_a_review_incomplete(self):
+        # CI changes need a person, but the reviewer saw everything.
+        self.assertTrue(outcome(result(), scope(workflow_changes=[".github/workflows/ci.yml"]))["complete"])
 
 
 if __name__ == "__main__":

@@ -10,8 +10,13 @@ name: frontend-pre-check
 #   gate    - gate.py decides; no secret, no checkout of the pull request.
 #             A head whose patch set, description and review settings are
 #             byte-identical to those of the stored result gets "carry":
-#             no analysis, the review job carries that result over
-#   analyse - context/collect.py gathers the context from the API, the
+#             no analysis, the review job carries that result over. A head
+#             that descends from the commit of a stored complete review gets
+#             "run" with since=: an incremental review of the changes since
+#             that commit
+#   analyse - context/collect.py gathers the context from the API (for an
+#             incremental review only the changes since that commit, with
+#             the whole diff and the earlier review as context), the
 #             reviewer runs with the secret, a read-only token and read-only
 #             tools, review/evidence.py measures its reading of the diff
 #   review  - report.sh publish: review/evaluate.py decides the outcome,
@@ -83,6 +88,14 @@ on:
         description: "Pre-check runs of one pull request in the last hour above which a run stops (1-60)"
         type: number
         default: 8
+      incremental_max_lines:
+        description: "Changed lines since the earlier review (after the exclusions) up to which a new push gets an incremental review of those changes only (0-20000; 0 turns incremental reviews off)"
+        type: number
+        default: 1000
+      incremental_max_share:
+        description: "Per cent of the changed lines of the whole diff up to which the changes since the earlier review get an incremental review (1-100)"
+        type: number
+        default: 50
       standards_ref:
         description: "Full commit SHA of gi-org-pl/gi-tech-standards whose docs the reviewer checks against; bumped with a release of this repository"
         type: string
@@ -116,6 +129,8 @@ jobs:
       config: ${{ steps.decide.outputs.config }}
       patches: ${{ steps.decide.outputs.patches }}
       base: ${{ steps.decide.outputs.base }}
+      since: ${{ steps.decide.outputs.since }}
+      full_reason: ${{ steps.decide.outputs.full_reason }}
     steps:
       - name: Check out the pre-check scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,6 +149,8 @@ jobs:
           MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
           TIMEOUT: ${{ inputs.timeout_minutes }}
           MAX_RUNS: ${{ inputs.max_runs_per_hour }}
+          INCREMENTAL_MAX_LINES: ${{ inputs.incremental_max_lines }}
+          INCREMENTAL_MAX_SHARE: ${{ inputs.incremental_max_share }}
           EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
           DOC_REPOS: ${{ inputs.doc_repos }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
@@ -238,6 +255,12 @@ jobs:
           MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
           EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
           DOC_REPOS: ${{ inputs.doc_repos }}
+          # The gate's answer: the commit to review the changes since, or why
+          # the whole pull request (checked again by the collector).
+          SINCE: ${{ needs.gate.outputs.since }}
+          FULL_REASON: ${{ needs.gate.outputs.full_reason }}
+          INCREMENTAL_MAX_LINES: ${{ inputs.incremental_max_lines }}
+          INCREMENTAL_MAX_SHARE: ${{ inputs.incremental_max_share }}
           GH_TOKEN: ${{ github.token }}
         run: python3 "$RUNNER_TEMP/pre-check-tools/pre-check/context/collect.py"
 
@@ -300,6 +323,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      # Inline comments, and resolving the workflow's own threads of findings
+      # an incremental review found fixed (review/resolve.py).
       pull-requests: write
       issues: write
       checks: read

@@ -18,7 +18,6 @@ Usage:
 Environment: HEAD_SHA, RUN_URL, MODEL, WORKFLOW_SHA, COVERAGE, APPROVAL_GATE.
 """
 
-import hashlib
 import json
 import os
 import re
@@ -30,11 +29,13 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
 import contracts  # noqa: E402
-from evaluate import redact  # noqa: E402
+from evaluate import fingerprint, redact  # noqa: E402,F401  (fingerprint: the id of a finding)
 
 MARKER = "<!-- gi-pre-check -->"
 FINDING_MARKER = "<!-- gi-pre-check-finding {} -->"
-MAX_COMMENT = 60000
+# With the state line and the record of findings (contracts.MAX_RECORD) the
+# comment stays within the 65536 characters GitHub allows.
+MAX_COMMENT = 54000
 MAX_ITEMS = 20
 MAX_SHOWN = 30
 MAX_INLINE = 15
@@ -171,11 +172,6 @@ def cell(text):
     return re.sub(r"(?<!\\)((?:\\\\)*)\|", r"\1\\|", text)
 
 
-def fingerprint(f):
-    identity = "\n".join([f["path"], str(f.get("line") or ""), f.get("side", "RIGHT"), " ".join(f["title"].lower().split())])
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-
-
 def footer():
     head = re.sub(r"[^0-9a-f]", "", os.environ.get("HEAD_SHA", ""))[:7]
     model = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("MODEL", ""))[:64] or "default"
@@ -239,6 +235,10 @@ def where(f, scope):
     """file:line of a finding, linked to the commit it is about - the link is
     built here from the scope, never taken from the model."""
     path, line, side = f["path"], f.get("line"), f.get("side", "RIGHT")
+    if f.get("carried"):
+        # Its line is that of the commit it was first reported on, not of the
+        # head: the file only, without a link.
+        return code(path.rsplit("/", 1)[-1])
     label = path.rsplit("/", 1)[-1] + (":{}".format(line) if line else "")
     repo = os.environ.get("REPO", "")
     changed = set(scope["hunks"]) | set(scope["reviewed"]) | {u["path"] for u in scope["unreviewable"]}
@@ -267,11 +267,38 @@ def decision_line(d):
     return "- **{}** {}".format(one_line(d["lead"], 80), one_line(d["detail"], 400))
 
 
+def sha7(value):
+    return re.sub(r"[^0-9a-f]", "", value or "")[:7]
+
+
+def review_line(scope, evaluation):
+    """Which review ran: the changes since the earlier review, or the whole
+    pull request and why. Fixed texts and numbers only."""
+    review = scope["review"]
+    if review["mode"] == "incremental":
+        fixed = len(evaluation.get("fixed") or [])
+        return ("Reviewed the changes since `{}`: {} changed line(s) in {} file(s), with the whole diff as context; "
+                "{} earlier finding(s) checked again, {} of them fixed.").format(
+                    sha7(review["since"]), review["lines"], len(review["files"]), review["earlier"], fixed)
+    if review["reason"] in ("", "first"):
+        return "Full review of the pull request."
+    return "Full review of the pull request: {}.".format(contracts.FULL_REASONS.get(review["reason"], "unknown"))
+
+
 def scope_lines(result, scope, coverage):
     reading = {"full": "read in full", "partial": "not read in full", "none": "reading not observed"}.get(coverage, "reading not observed")
     checked = "- Checked: {} file(s), {} changed lines of {} against {} ({}); gi-tech-standards {}".format(
         len(scope["reviewed"]), scope["diff_lines"], code(scope["head"][:7]), code(scope["base"][:7]), reading,
         code(scope["standards"][:7]))
+    review = scope["review"]
+    if review["mode"] == "incremental":
+        checked = ("- Checked: the changes since {}, {} file(s) and {} changed lines ({}), against the whole diff of "
+                   "{} against {} ({} file(s), {} changed lines) as context; gi-tech-standards {}").format(
+                       code(sha7(review["since"])), len(review["files"]), review["lines"], reading,
+                       code(scope["head"][:7]), code(scope["base"][:7]), len(scope["reviewed"]), scope["diff_lines"],
+                       code(scope["standards"][:7]))
+        if review["whole"]:
+            checked += "; given whole, as the base branch changed them too: " + ", ".join(code(n) for n in review["whole"])
     if scope["repo_docs"]:
         checked += "; the repository guide: " + ", ".join(code(d) for d in scope["repo_docs"][:MAX_LISTED])
         if len(scope["repo_docs"]) > MAX_LISTED:
@@ -315,7 +342,12 @@ def details(summary, body_lines):
 
 
 def render(result, scope, evaluation, coverage):
-    findings = result["findings"]
+    # The findings of the evaluation: with an incremental review, those the
+    # reviewer gave together with the earlier ones still open, each with its
+    # id (evaluate.combine).
+    findings = evaluation.get("findings")
+    if findings is None:
+        findings = [dict(f, id=fingerprint(f)) for f in result["findings"]]
     shown = sorted(findings, key=lambda f: f["severity"] != "blocking")[:MAX_SHOWN]
 
     def in_diff(f):
@@ -325,7 +357,7 @@ def render(result, scope, evaluation, coverage):
     body_limit = MAX_BODY if len(shown) <= 10 else 1200
     inline, rows, entries = [], [], []
     for f in shown:
-        fp = fingerprint(f)
+        fp = f["id"] if re.match(r"^[0-9a-f]{16}$", f.get("id") or "") else fingerprint(f)
         dot = DOTS[f["severity"]]
         title = one_line(f["title"], 90)
         body = multi_line(f.get("body", ""), body_limit)
@@ -340,10 +372,10 @@ def render(result, scope, evaluation, coverage):
             # was attached; model text cannot contain "<", so cannot forge one.
             marker = "<!-- inline {} -->".format(fp)
         rows.append("| {} | {} | {} |".format(dot, cell(title), cell(where(f, scope))))
-        location = code(f["path"] + (":{}".format(f["line"]) if f.get("line") else ""))
+        location = code(f["path"] + (":{}".format(f["line"]) if f.get("line") and not f.get("carried") else ""))
         entries.append("**{} {}** - {}{}\n\n{}".format(dot, title, location, marker, body or "(no details given)"))
 
-    lines = [headline(evaluation), "", one_line(result["summary"], 200)]
+    lines = [headline(evaluation), "", one_line(result["summary"], 200), "", review_line(scope, evaluation)]
     status = status_lines(evaluation)
     if status:
         lines += [""] + status
@@ -362,6 +394,11 @@ def render(result, scope, evaluation, coverage):
 
     if entries:
         lines += details("Finding details ({})".format(len(shown)), ["\n\n".join(entries)])
+    fixed = evaluation.get("fixed") or []
+    if fixed:
+        lines += details("Fixed since `{}` ({})".format(sha7(scope["review"]["since"]), len(fixed)),
+                         ["- {} {} - {}".format(DOTS[e["severity"]], one_line(e["title"], 90), code(e["path"]))
+                          for e in fixed[:MAX_SHOWN]])
     all_decisions = []
     for key, label in CATEGORIES:
         items = result["decisions"][key][:MAX_ITEMS]
@@ -400,6 +437,9 @@ def carried(comment, head, reviewed):
     if lines and lines[0] == MARKER:
         lines = lines[1:]
     if lines and lines[0].startswith("<!-- gi-pre-check-state "):
+        lines = lines[1:]
+    # The record of the findings, which report.sh writes again with the state.
+    if lines and lines[0].startswith(contracts.RECORD_PREFIX):
         lines = lines[1:]
     text = "\n".join(lines)
     text = re.sub(r"^" + re.escape(CARRIED) + r".*\n\n?", "", text, flags=re.MULTILINE)
