@@ -175,12 +175,13 @@ def plan_increment(gh, env, pr, files, merge_base, excludes, special, full):
 
 
 def write_previous(ctx_dir, ctx, since, earlier, body, state):
-    """previous.md: the earlier findings with the ids the reviewer refers to,
-    and the earlier Pre-check comment as it was published - both quoted data
-    (titles and bodies are the earlier reviewer's text about the pull
-    request)."""
-    findings = ["- id {} - {} - {}{} - {}".format(e["id"], e["severity"], e["path"], ":{}".format(e["line"]) if e["line"] else "",
-                                                 e["title"]) for e in earlier]
+    """previous.md: the earlier findings with the ids the reviewer refers to
+    and the subject each was first raised with, and the earlier Pre-check
+    comment as it was published - both quoted data (titles and bodies are
+    the earlier reviewer's text about the pull request)."""
+    findings = ["- id {} - {} - subject {} - {}{} - {}".format(
+        e["id"], e["severity"], contracts.record_subject(e), e["path"], ":{}".format(e["line"]) if e["line"] else "",
+        e["title"]) for e in earlier]
     published = "\n".join(line for line in body.split("\n") if not line.startswith("<!-- gi-pre-check"))
     if state["outcome"] not in contracts.CARRYABLE:
         # A later run without a result replaced the comment: the text of the
@@ -325,7 +326,8 @@ def incremental_index(s, increment_class):
     ]
     if r["description_changed"]:
         parts.append("- The description or the draft state changed since the earlier review: judge the description again,"
-                     " against the whole diff.")
+                     " against the whole diff, and check again every earlier finding about the description (subject"
+                     " `description` in `previous.md`) - also when `diff.patch` is empty.")
     else:
         parts.append("- The description is unchanged since the earlier review, which judged it; judge it again only where"
                      " the new changes make it untrue.")

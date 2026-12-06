@@ -356,16 +356,58 @@ RECORD_SCHEMA = {
             "line": {"type": "integer", "minimum": 0},
             "side": {"type": "string", "enum": ["RIGHT", "LEFT"]},
             "title": {"type": "string", "maxLength": 90},
+            # Optional only so that a record written before the subject
+            # existed still reads (record_subject); every record written now
+            # has it.
+            "subject": {"type": "string", "enum": ["code", "description"]},
         },
     },
 }
 FINDING_ID = re.compile(r"^[0-9a-f]{16}$")
 
+# What a finding is about (REVIEWER.md, "Findings"): "code" - a file of the
+# pull request, fixed by changing that file - or "description" - the pull
+# request's description or metadata (a linked issue, the rationale, the
+# design comparison, the verification, a claim the diff does not back), fixed
+# by editing the description. The subject decides what an incremental review
+# may count as fixed (review/evaluate.py may_be_fixed); it is set once, when
+# the finding is first raised (finding_subject), stored in the record, and
+# never changed by a later review.
+SUBJECTS = ("code", "description")
+# Where a finding about the description points: the file the reviewer reads
+# it from. Such a finding is about the description whatever subject it gives.
+DESCRIPTION_PATHS = ("pr.md", ".pre-check-context/pr.md")
+
+
+def finding_subject(finding):
+    """The subject of a finding as it is first raised. "description" only
+    when the finding points at the description (DESCRIPTION_PATHS), or when
+    the reviewer gives that subject for a finding that is not attached to a
+    line: a finding the reviewer can attach to a line of the diff is about
+    that code. Anything else - no subject, an unknown one - is "code", which
+    only a change of its file can fix."""
+    if finding.get("path") in DESCRIPTION_PATHS:
+        return "description"
+    if finding.get("subject") == "description" and not finding.get("line") and not finding.get("inline"):
+        return "description"
+    return "code"
+
+
+def record_subject(entry):
+    """The subject of a record entry: the one stored when the finding was
+    first raised; for an entry of an older record without one, what that
+    version decided from the path alone (no path or the description's)."""
+    if entry.get("subject") in SUBJECTS:
+        return entry["subject"]
+    return "description" if entry.get("path") in ("",) + DESCRIPTION_PATHS else "code"
+
 
 def record_items(findings):
-    """The record entries of FINDINGS (each with its "id"); line 0 for none."""
+    """The record entries of FINDINGS (each with its "id" and, from
+    review/evaluate.py, its "subject"); line 0 for none."""
     return [{"id": f["id"], "severity": f["severity"], "path": f["path"], "line": int(f.get("line") or 0),
-             "side": f.get("side") or "RIGHT", "title": f["title"]} for f in findings]
+             "side": f.get("side") or "RIGHT", "title": f["title"],
+             "subject": f["subject"] if f.get("subject") in SUBJECTS else finding_subject(f)} for f in findings]
 
 
 def encode_record(items):

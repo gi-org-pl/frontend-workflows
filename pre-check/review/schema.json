@@ -24,9 +24,10 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "path", "title", "body", "inline"],
+        "required": ["severity", "subject", "path", "title", "body", "inline"],
         "properties": {
           "severity": { "type": "string", "enum": ["blocking", "non-blocking"] },
+          "subject": { "type": "string", "enum": ["code", "description"] },
           "path": { "type": "string", "maxLength": 400 },
           "line": { "type": "integer", "minimum": 1 },
           "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },

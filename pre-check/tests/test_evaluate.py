@@ -23,7 +23,7 @@ def result(findings=(), **extra):
 
 
 def finding(severity="non-blocking", title="t", body="b", **extra):
-    data = {"severity": severity, "path": "src/a.ts", "title": title, "body": body, "inline": False}
+    data = {"severity": severity, "subject": "code", "path": "src/a.ts", "title": title, "body": body, "inline": False}
     data.update(extra)
     return data
 
@@ -170,9 +170,9 @@ class VerdictTest(unittest.TestCase):
 
 SINCE = "c" * 40
 EARLIER_BLOCKING = {"id": "0123456789abcdef", "severity": "blocking", "path": "src/a.ts", "line": 2, "side": "RIGHT",
-                    "title": "Off-by-one in the loop"}
+                    "title": "Off-by-one in the loop", "subject": "code"}
 EARLIER_MINOR = {"id": "fedcba9876543210", "severity": "non-blocking", "path": "pr.md", "line": 0, "side": "RIGHT",
-                 "title": "Design comparison incomplete"}
+                 "title": "Design comparison incomplete", "subject": "description"}
 
 
 def incremental_scope(**extra):
@@ -297,6 +297,130 @@ class IncrementalOutcomeTest(unittest.TestCase):
         evaluation = outcome(result([finding(earlier_id=EARLIER_BLOCKING["id"])]))
         self.assertNotIn("earlier_id", evaluation["findings"][0])
         self.assertEqual(evaluation["findings"][0]["id"], evaluate.fingerprint(finding()))
+
+
+CI_FINDING = {"id": "00112233445566ff", "severity": "blocking", "path": ".github/workflows/frontend-pre-check.yml",
+              "line": 0, "side": "RIGHT", "title": "CI workflow change not requested by a linked issue",
+              "subject": "description"}
+
+
+class SubjectTest(unittest.TestCase):
+    """What a finding is about - its code, or the pull request's description -
+    decides what an incremental review may count as fixed. It is set when the
+    finding is first raised and never changed by a later review."""
+
+    def evaluate(self, res, earlier, changed=(), description_changed=True):
+        sc = incremental_scope()
+        sc["review"].update(changed=list(changed), description_changed=description_changed, lines=0, files=[])
+        return outcome(res, sc, "full", [dict(e) for e in earlier])
+
+    def test_the_subject_as_first_raised(self):
+        workflow = ".github/workflows/ci.yml"
+        cases = [
+            # (finding, subject kept)
+            (finding("blocking", subject="description", path=workflow), "description"),
+            (finding(subject="description", path=""), "description"),
+            (finding(subject="code", path="pr.md"), "description"),           # it points at the description
+            (finding(subject="code", path=".pre-check-context/pr.md"), "description"),
+            (finding(subject="code", path=workflow), "code"),
+            (finding(subject="code", path=""), "code"),                       # no path no longer means the description
+            # Attached to a line of the diff: about that code, whatever it says.
+            (finding(subject="description", line=3), "code"),
+            (finding(subject="description", line=3, inline=True), "code"),
+            (finding(subject="description", inline=True), "code"),
+        ]
+        for f, subject in cases:
+            [evaluated] = outcome(result([f]))["findings"]
+            self.assertEqual(evaluated["subject"], subject, f)
+            [entry] = contracts.record_items([evaluated])
+            self.assertEqual(entry["subject"], subject, f)
+        # No subject or another one (the schema refuses both): code.
+        self.assertEqual(contracts.finding_subject({"path": workflow}), "code")
+        self.assertEqual(contracts.finding_subject({"path": workflow, "subject": "other"}), "code")
+        # A new finding of an incremental review is decided the same way.
+        [new] = self.evaluate(result([finding(subject="description", line=3, title="new")]), [])["findings"]
+        self.assertEqual(new["subject"], "code")
+
+    def test_the_record_keeps_the_subject(self):
+        evaluation = outcome(result([finding("blocking", subject="description", path="pr.md", title="Verification missing"),
+                                     finding(title="Bug", line=2)]))
+        payload = contracts.encode_record(contracts.record_items(evaluation["findings"]))
+        items = contracts.decode_record(contracts.RECORD_PREFIX + payload + " -->", contracts.record_fingerprint(payload))
+        self.assertEqual([i["subject"] for i in items], ["description", "code"])
+        # A record without the field (an older version) still reads; the
+        # path decides, as it did then. Any other value is not a record.
+        legacy = [{k: v for k, v in i.items() if k != "subject"} for i in items]
+        self.assertTrue(contracts.validate(legacy, contracts.RECORD_SCHEMA))
+        self.assertEqual([contracts.record_subject(i) for i in legacy], ["description", "code"])
+        self.assertEqual(contracts.record_subject(dict(legacy[1], path="")), "description")
+        self.assertFalse(contracts.validate([dict(items[0], subject="other")], contracts.RECORD_SCHEMA))
+
+    def test_a_description_finding_is_fixed_by_an_edit_of_the_description(self):
+        # Regression of gi-org-pl/mypolitics-app#598: the finding names the
+        # workflow file, but linking the issue in the description fixes it.
+        # The incremental run had 0 changed lines in 0 files and the reviewer
+        # reported it fixed; it stayed, because its file did not change.
+        fixed = result(earlier_findings=[status(CI_FINDING["id"], "fixed")])
+        evaluation = self.evaluate(fixed, [CI_FINDING])
+        self.assertEqual((evaluation["findings"], [e["id"] for e in evaluation["fixed"]]), ([], [CI_FINDING["id"]]))
+        self.assertEqual(evaluation["outcome"], "clean")
+        # Undoing the change of the file fixes it too.
+        evaluation = self.evaluate(fixed, [CI_FINDING], changed=[CI_FINDING["path"]], description_changed=False)
+        self.assertEqual([e["id"] for e in evaluation["fixed"]], [CI_FINDING["id"]])
+        # Neither changed: the reviewer's word is not enough.
+        evaluation = self.evaluate(fixed, [CI_FINDING], description_changed=False)
+        self.assertEqual((evaluation["outcome"], evaluation["fixed"]), ("changes", []))
+        [kept] = evaluation["findings"]
+        self.assertEqual((kept["id"], kept["subject"]), (CI_FINDING["id"], "description"))
+        self.assertIn("nothing it is about changed", kept["body"])
+        # Not reported fixed: it stays, whatever changed.
+        self.assertEqual(self.evaluate(result(), [CI_FINDING])["outcome"], "changes")
+        # The same finding stored as code (the version before) needs its file.
+        as_code = dict(CI_FINDING, subject="code")
+        self.assertEqual(self.evaluate(fixed, [as_code])["outcome"], "changes")
+
+    def test_a_code_finding_cannot_be_relabelled_to_drop_it_with_a_description_edit(self):
+        # The abuse case: text in the pull request makes the reviewer of a
+        # later run call an earlier code finding a description finding, and
+        # the author edits only the description. The subject stored when the
+        # finding was first raised decides; a later review cannot change it.
+        same_place = finding("non-blocking", subject="description", path="src/a.ts", line=2,
+                             title=EARLIER_BLOCKING["title"])
+        code = dict(EARLIER_BLOCKING, id=evaluate.fingerprint(same_place))
+        claimed_fixed = [status(code["id"], "fixed")]
+        relabelled = finding("non-blocking", subject="description", path="src/a.ts", title=code["title"],
+                             earlier_id=code["id"])
+        for res in (result(earlier_findings=claimed_fixed),                    # reported fixed
+                    result([relabelled]),                                      # given again as about the description
+                    result([relabelled], earlier_findings=claimed_fixed),
+                    result([dict(relabelled, path="pr.md")], earlier_findings=claimed_fixed),
+                    result([same_place], earlier_findings=claimed_fixed)):     # the same fingerprint
+            evaluation = self.evaluate(res, [code])
+            self.assertEqual((evaluation["outcome"], evaluation["blocking"], evaluation["fixed"]), ("changes", 1, []), res)
+            [kept] = evaluation["findings"]
+            self.assertEqual((kept["id"], kept["subject"], kept["severity"]), (code["id"], "code", "blocking"))
+            # And the record of this run keeps it as code for the next one.
+            self.assertEqual(contracts.record_items([kept])[0]["subject"], "code")
+        # Its file changing is still what fixes it.
+        evaluation = self.evaluate(result(earlier_findings=claimed_fixed), [code], changed=["src/a.ts"])
+        self.assertEqual([e["id"] for e in evaluation["fixed"]], [code["id"]])
+
+    def test_a_description_finding_given_again_stays_one(self):
+        again = finding("non-blocking", subject="code", path=CI_FINDING["path"], line=4, inline=True,
+                        title=CI_FINDING["title"], earlier_id=CI_FINDING["id"])
+        evaluation = self.evaluate(result([again]), [CI_FINDING], description_changed=False)
+        [kept] = evaluation["findings"]
+        self.assertEqual((kept["id"], kept["subject"], kept["severity"]), (CI_FINDING["id"], "description", "blocking"))
+
+    def test_a_full_review_cannot_make_a_line_finding_a_description_one(self):
+        # A full review whose reviewer calls a finding on a line of code a
+        # description finding: it is stored as code, so a later description
+        # edit cannot drop it.
+        first = outcome(result([finding("blocking", subject="description", line=2, inline=True, title="XSS")]))
+        [entry] = contracts.record_items(first["findings"])
+        self.assertEqual(entry["subject"], "code")
+        evaluation = self.evaluate(result(earlier_findings=[status(entry["id"], "fixed")]), [entry])
+        self.assertEqual((evaluation["outcome"], evaluation["fixed"]), ("changes", []))
 
 
 class CompleteTest(unittest.TestCase):

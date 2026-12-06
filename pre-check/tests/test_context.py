@@ -721,6 +721,37 @@ class CollectIncrementalTest(unittest.TestCase):
         self.assertTrue(scope["review"]["description_changed"])
         self.assertIn("judge the description again", texts["INDEX.md"])
 
+    def test_a_description_edit_alone_is_reviewed_with_its_description_findings(self):
+        # gi-org-pl/mypolitics-app#598: the earlier review raised a finding
+        # about the description ("CI workflow change not requested by a
+        # linked issue"); the author linked an issue, which changed only the
+        # description. The run on the same head is incremental with an empty
+        # increment, and the reviewer is told to check that finding again.
+        ci = {"id": "00112233445566ff", "severity": "blocking", "path": ".github/workflows/frontend-pre-check.yml",
+              "line": 0, "side": "RIGHT", "title": "CI workflow change not requested by a linked issue",
+              "subject": "description"}
+        routes = self.routes(head=SINCE, comments=[stored_comment(findings=[ci], fingerprint="f" * 64)],
+                             head_files=[], status="identical")
+        scope, texts = self.collect(routes, HEAD_SHA=SINCE)
+        review = scope["review"]
+        self.assertEqual((review["mode"], review["lines"], review["files"], review["changed"], review["earlier"]),
+                         ("incremental", 0, [], [], 1))
+        self.assertTrue(review["description_changed"])
+        self.assertEqual(texts["diff.patch"], "")
+        self.assertIn("check again every earlier finding about the description", texts["INDEX.md"])
+        self.assertIn("also when `diff.patch` is empty", texts["INDEX.md"])
+        self.assertIn("id 00112233445566ff - blocking - subject description - .github/workflows/frontend-pre-check.yml",
+                      texts["previous.md"])
+
+    def test_previous_md_names_the_subject_of_every_earlier_finding(self):
+        # A record written before the subject existed: the subject that
+        # version decided from the path alone.
+        legacy = [dict(EARLIER[0]), {"id": "fedcba9876543210", "severity": "non-blocking", "path": "pr.md", "line": 0,
+                                     "side": "RIGHT", "title": "Verification missing"}]
+        _, texts = self.collect(self.routes(comments=[stored_comment(findings=legacy)]))
+        self.assertIn("id 0123456789abcdef - blocking - subject code - src/a.ts:2", texts["previous.md"])
+        self.assertIn("id fedcba9876543210 - non-blocking - subject description - pr.md", texts["previous.md"])
+
     def test_fallbacks_review_everything_with_the_reason(self):
 
         cases = [
