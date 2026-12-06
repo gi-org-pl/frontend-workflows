@@ -251,8 +251,9 @@ cmd_e2e() {
     args+=("--project=$PROJECT")
   fi
   if [ -n "${SHARD:-}" ]; then
-    [[ "$SHARD" =~ ^([1-8])/([1-8])$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
+    if ! [[ "$SHARD" =~ ^([1-8])/([1-8])$ ]] || [ "${BASH_REMATCH[1]}" -gt "${BASH_REMATCH[2]}" ]; then
       die "the shard '$SHARD' is not i/n with 1 <= i <= n <= 8"
+    fi
     args+=("--shard=$SHARD")
   fi
   case "${MULTI:-false}" in
