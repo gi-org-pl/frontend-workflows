@@ -3,7 +3,7 @@
 
 The state line, the record of findings and the stored outcome that the gate,
 the collector and the review job build on come from the Pre-check comment:
-the first comment of the workflow's account (github-actions[bot]) that starts
+the newest comment of the workflow's account (github-actions[bot]) that starts
 with the marker. Its author alone is not enough: anyone with write access to
 the repository can edit a comment, and could forge an outcome, an anchor or an
 empty record. So the comment counts only when every edit in its history is
@@ -23,6 +23,8 @@ Command line, for report.sh:
   stored.py REPO PR_NUMBER body     print the whole comment, likewise
   stored.py REPO PR_NUMBER check    exit 0 when there is no comment or it is
                                     the workflow's alone, 3 when it was edited
+  stored.py REPO PR_NUMBER ids      print "ID trusted|edited" for every marker
+                                    comment, oldest first
 Any API failure exits 1.
 """
 
@@ -76,18 +78,34 @@ def untouched(gh, node_id):
     return False
 
 
-def read(gh, repo, number):
-    """(body, edited): the Pre-check comment's body (None when there is none,
-    or when it was edited - EDITED then says so). Raises github.GitHubError
-    (or KeyError, TypeError) when the API cannot be read."""
+def marker_comments(gh, repo, number):
+    """Every comment of the workflow's account that starts with the marker,
+    oldest first (the order of the API). Normally there is one; after a
+    retirement that could not be written there can be more."""
     comments = gh.api("repos/{}/issues/{}/comments?per_page=100".format(repo, number), paginate=True)
-    for comment in comments or []:
-        body = (comment or {}).get("body") or ""
-        if (comment.get("user") or {}).get("login") == contracts.BOT and body.startswith(contracts.MARKER):
-            if not untouched(gh, comment.get("node_id") or ""):
-                return None, True
-            return body.replace("\r\n", "\n"), False
-    return None, False
+    return [c for c in comments or [] if isinstance(c, dict) and (c.get("user") or {}).get("login") == contracts.BOT
+            and (c.get("body") or "").startswith(contracts.MARKER)]
+
+
+def read(gh, repo, number):
+    """(body, edited): the body of the Pre-check comment - the NEWEST marker
+    comment, the one report.sh writes to - or None when there is none, or
+    when it was edited (EDITED then says so). An older marker comment never
+    stands in for an edited newer one: its state would be stale. Raises
+    github.GitHubError (or KeyError, TypeError) when the API cannot be read."""
+    found = marker_comments(gh, repo, number)
+    if not found:
+        return None, False
+    newest = found[-1]
+    if not untouched(gh, newest.get("node_id") or ""):
+        return None, True
+    return newest["body"].replace("\r\n", "\n"), False
+
+
+def verdicts(gh, repo, number):
+    """[(REST id, trusted)] of every marker comment, oldest first; report.sh
+    writes to the newest trusted one and retires every other."""
+    return [(c.get("id"), untouched(gh, c.get("node_id") or "")) for c in marker_comments(gh, repo, number)]
 
 
 def main(argv):
@@ -96,6 +114,11 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     try:
+        if argv[3] == "ids":
+            for identifier, trusted in verdicts(github, argv[1], argv[2]):
+                if str(identifier).isdigit():
+                    print(identifier, "trusted" if trusted else "edited")
+            return 0
         body, edited = read(github, argv[1], argv[2])
     except (github.GitHubError, KeyError, TypeError, AttributeError, ValueError):
         return 1

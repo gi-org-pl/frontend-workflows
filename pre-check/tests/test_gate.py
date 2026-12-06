@@ -304,13 +304,13 @@ class CarryOverTest(unittest.TestCase):
         elsewhere = {"user": {"login": "github-actions[bot]"}, "body": "<!-- gi-pre-check -->\ntext\n" + self.stored()}
         self.assertEqual(self.decide(self.gh(comments=[elsewhere]))[0], "run")
         # Another comment of the workflow account: one that does not start
-        # with the marker does not count, and of those that do, only the first
-        # - the one report.sh updates - counts.
+        # with the marker does not count, and of those that do, only the newest
+        # - the one report.sh updates; it retires the others - counts.
         other = {"user": {"login": "github-actions[bot]"}, "body": "Coverage\n" + self.stored()}
         self.assertEqual(self.decide(self.gh(comments=[other]))[0], "run")
         stale = comment(self.stored(outcome="invalid"))
-        self.assertEqual(self.decide(self.gh(comments=[stale, comment(self.stored())]))[0], "run")
-        self.assertEqual(self.decide(self.gh(comments=[comment(self.stored()), stale]))[0], "carry")
+        self.assertEqual(self.decide(self.gh(comments=[stale, comment(self.stored())]))[0], "carry")
+        self.assertEqual(self.decide(self.gh(comments=[comment(self.stored()), stale]))[0], "run")
 
     def test_an_api_failure_means_a_review(self):
         for route in ("repos/gi-org-pl/app/pulls/7", "repos/gi-org-pl/app/pulls/7/files?per_page=100",

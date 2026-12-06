@@ -325,19 +325,8 @@ def parse_state(line):
     return state
 
 
-def pre_check_comment(comments):
-    """The body of the Pre-check comment among COMMENTS (the first comment by
-    the workflow's account that starts with the marker), or None. The state
-    and the record are read from it only: nothing a person or the pull request
-    writes elsewhere counts."""
-    for comment in comments or []:
-        body = (comment or {}).get("body") or ""
-        if ((comment.get("user") or {}).get("login") == BOT and body.startswith(MARKER)):
-            return body.replace("\r\n", "\n")
-    return None
-
-
 def comment_line(body, index):
+    """Line INDEX of a comment body (context/stored.py reads the comment)."""
     lines = (body or "").split("\n")
     return lines[index] if len(lines) > index else ""
 

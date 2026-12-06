@@ -594,8 +594,9 @@ the same:
     does not mention at all is carried forward with a fixed text and without a link to a line (its line numbers are
     those of an older commit),
   - "fixed" counts only when what the finding is about changed since the reviewed commit: its file is among the names
-    the commits since touched (both names of a rename, removed files, what a merge brought in; `review.changed` in the
-    scope), or, for a finding about the description (`path: "pr.md"`), the description changed. Otherwise the finding
+    of the increment - the pull request's own changes since then, both names of a rename, removed files, and the
+    files given whole; not what only a merge of the base branch brought in (`review.changed` in the scope) - or, for a
+    finding about the description (`path: "pr.md"`), the description changed. Otherwise the finding
     stays, whatever the reviewer says - a description-only edit never drops a finding about code,
   - an earlier blocking finding stays blocking, whatever severity it is given now,
   - the new findings count as in a full review; an id that is not one of the earlier findings counts for nothing, and
@@ -619,7 +620,10 @@ the same:
   included) has the workflow as its editor - the Bot `github-actions`, which is how the workflow's own in-place updates
   appear (checked on mypolitics-app) - and no entry was deleted. Otherwise nothing in it is trusted: a full review, no
   carry-over, no anchor kept, and a review event does not pass; the review job retires that comment (its marker
-  replaced, its history kept) and writes a new one, so later runs can trust theirs again.
+  replaced, its history kept) and writes a new one, so later runs can trust theirs again. The Pre-check comment is the
+  **newest** marker comment of the workflow's account; an older one never stands in for an edited newer one (its state
+  would be stale). Should more than one exist - a retirement that could not be written - the review job writes to the
+  newest one only the workflow wrote and edited, and retires every other marker comment, edited or not.
 - **Before publishing**, the review job reads the stored state and the record again and publishes only while they are
   still the ones the review was built on (the same anchor commit, the same record); otherwise the run publishes
   nothing and fails as superseded. Every check of a publication applies as well: the head, the diff, the description

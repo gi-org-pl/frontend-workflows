@@ -162,10 +162,13 @@ def plan_increment(gh, env, pr, files, merge_base, excludes, special, full):
     lines = sum(int(r.get("changes") or 0) for r in records) - classification["excluded_lines"]
     if classification["not_reviewed"] or lines > max_lines or lines * 100 > share * full["diff_lines"]:
         raise increment.Unclear("large")
-    # Every name the commits since SINCE touched (both names of a rename,
-    # removed files, what a merge brought in): an earlier finding counts as
-    # fixed only when what it is about changed (review/evaluate.py combine).
-    changed = sorted({n for r in head_files for n in increment.names(r) if n})
+    # Every name of the increment: the pull request's own changes since SINCE
+    # (both names of a rename, removed files) and the files given whole - not
+    # what only a merge of the base branch brought in. An earlier finding
+    # counts as fixed only when what it is about is among them
+    # (review/evaluate.py combine), so a merge of the base cannot "fix" a
+    # finding about a file the pull request did not change.
+    changed = sorted({n for r in records for n in increment.names(r) if n})
     return {"state": state, "earlier": earlier, "body": body, "classification": classification, "patch": patch,
             "whole": whole, "changed": changed,
             "description_changed": state["anchor_fingerprint"] != contracts.fingerprint(pr)}

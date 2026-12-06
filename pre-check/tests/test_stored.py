@@ -56,6 +56,21 @@ class TrustTest(unittest.TestCase):
         self.assertEqual(stored.read(gh(comments=[comment(login="writer"), comment(body="other")]), REPO, 7), (None, False))
         self.assertEqual(stored.read(gh(comments=[]), REPO, 7), (None, False))
 
+    def test_the_newest_marker_comment_is_the_pre_check_comment(self):
+        older, newer = comment(body=BODY + " (older)", node_id="IC_0"), comment()
+        self.assertEqual(stored.read(gh(comments=[older, newer]), REPO, 7), (BODY, False))
+
+        class PerNode(FakeGitHub):
+            """The older comment is the workflow's alone, the newer was edited."""
+            def api(self, path, paginate=False, fields=None):
+                if path == "graphql":
+                    return edits(WORKFLOW) if fields["id"] == "IC_0" else edits(PERSON)
+                return super().api(path, paginate, fields)
+        # An edited newest comment is not replaced by an older one (stale).
+        self.assertEqual(stored.read(PerNode({COMMENTS: [older, newer]}), REPO, 7), (None, True))
+        self.assertEqual(stored.verdicts(PerNode({COMMENTS: [dict(older, id=41), dict(newer, id=42)]}), REPO, 7),
+                         [(41, True), (42, False)])
+
     def test_every_page_of_the_history_is_read(self):
         pages = [edits(WORKFLOW, more=True), edits(WORKFLOW)]
 
@@ -92,6 +107,14 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.run_main(["line", "1"], self.fake(edits(PERSON))), (0, ""))
         self.assertEqual(self.run_main(["body"], self.fake(edits(PERSON))), (0, ""))
         self.assertEqual(self.run_main(["check"], self.fake(edits(PERSON)))[0], 3)
+
+    def test_ids_lists_every_marker_comment(self):
+        github = gh(comments=[dict(comment(node_id="IC_0"), id=41), dict(comment(), id=42), dict(comment(), id="x")])
+        github.GitHubError = GitHubError
+        self.assertEqual(self.run_main(["ids"], github), (0, "41 trusted\n42 trusted\n"))
+        github = gh(comments=[dict(comment(), id=42)], history=edits(PERSON))
+        github.GitHubError = GitHubError
+        self.assertEqual(self.run_main(["ids"], github), (0, "42 edited\n"))
 
     def test_an_api_failure_exits_1(self):
         self.assertEqual(self.run_main(["line", "1"], self.fake(GitHubError("down")))[0], 1)

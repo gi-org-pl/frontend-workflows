@@ -2,7 +2,17 @@
 # Integration test of report.sh against a fake gh: the exit status of every
 # mode, which is the contract of the required check, and what gets published.
 # Run: bash pre-check/tests/test_report.sh
+#
+# Linux only (the ci workflow, or WSL): report.sh reads the Pre-check comment
+# and resolves threads through Python (context/stored.py, review/resolve.py),
+# which calls `gh` - and a Windows Python cannot run the fake gh, a bash
+# script. Under Git Bash on Windows the test says so and stops.
 set -uo pipefail
+
+if [ "$(uname -s | cut -c1-5)" = MINGW ] || [ "$(uname -s | cut -c1-6)" = MSYS_N ]; then
+  echo "SKIPPED: test_report.sh needs Linux (the ci workflow, or WSL); a Windows Python cannot run the fake gh."
+  exit 0
+fi
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
@@ -39,14 +49,14 @@ case "$args" in
     else
       body=""
     fi
-    if [ -n "$body" ]; then
-      jq -n --arg body "$body" '[{id: 42, node_id: "IC_1", user: {login: "github-actions[bot]"}, body: $body}]'
-    else
-      echo '[]'
-    fi ;;
+    # FAKE_OLDER: the body of an older marker comment (id 41, node IC_0)
+    # before it, as after a retirement that could not be written.
+    jq -n --arg body "$body" --arg older "${FAKE_OLDER:-}"       '[if $older != "" then {id: 41, node_id: "IC_0", user: {login: "github-actions[bot]"}, body: $older} else empty end,
+        if $body != "" then {id: 42, node_id: "IC_1", user: {login: "github-actions[bot]"}, body: $body} else empty end]' ;;
   # Its edit history: the workflow's own edits unless FAKE_EDITS says else.
   *"api graphql"*"userContentEdits"*)
     editor=${FAKE_EDITOR:-'{"__typename":"Bot","login":"github-actions"}'}
+    if [[ "$args" == *"id=IC_0"* ]]; then editor=${FAKE_EDITOR_OLDER:-'{"__typename":"Bot","login":"github-actions"}'}; fi
     echo "{\"data\":{\"node\":{\"author\":{\"__typename\":\"Bot\",\"login\":\"github-actions\"},\"lastEditedAt\":\"2026-10-21T10:00:00Z\",\"editor\":$editor,\"userContentEdits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"deletedAt\":null,\"editor\":$editor}]}}}}" ;;
   *"issues/1/comments?per_page=100"*"| .id") echo "${FAKE_COMMENT_ID:-}" ;;
   *"compare/"*"merge_base_commit"*) echo "${FAKE_MERGE_BASE-$MB}" ;;
@@ -427,6 +437,21 @@ check "edited: a new result goes into a new comment" 0 env FAKE_COMMENT_ID=42 FA
 grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL result written into an edited comment"; failures=$((failures + 1)); }
 check "edited: the workflow's own comment is updated in place" 0 env FAKE_COMMENT_ID=42 FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
 if grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL a trusted comment was replaced"; failures=$((failures + 1)); fi
+# Two marker comments (a retirement that could not be written): the newest is
+# the Pre-check comment; every other one is retired.
+STALE=$(printf '%s\n%s\n%s' "<!-- gi-pre-check -->" "<!-- gi-pre-check-state event_time=2026-10-20T10:00:00Z fingerprint=$FP head=$HEAD_SHA base=$BASE_SHA outcome=changes -->" "## Pre-check: stale")
+check "two comments: the newest one's stored result counts, not the older one" 0 recheck FAKE_OLDER="$STALE" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "two comments: an edited newest one is not replaced by an older one" 1 recheck FAKE_OLDER="$STALE" FAKE_EDITOR="$WRITER" FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA"
+check "two comments: the result updates the newest and retires the older" 0 env FAKE_OLDER="$STALE" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/41" "$FAKE_LOG" || { echo "FAIL older comment not retired"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL newest comment not updated"; failures=$((failures + 1)); }
+if grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG"; then echo "FAIL a third comment was created"; failures=$((failures + 1)); fi
+check "two comments: an edited older one is retired too" 0 env FAKE_OLDER="$STALE" FAKE_EDITOR_OLDER="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/41" "$FAKE_LOG" || { echo "FAIL edited older comment not retired"; failures=$((failures + 1)); }
+grep -q -- "-X PATCH repos/gi-org-pl/x/issues/comments/42" "$FAKE_LOG" || { echo "FAIL trusted newest comment not updated"; failures=$((failures + 1)); }
+check "two comments: both edited, both retired and a new one written" 0 env FAKE_OLDER="$STALE" FAKE_EDITOR_OLDER="$WRITER" FAKE_EDITOR="$WRITER" FAKE_STORED="$COMPLETE" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+[ "$(grep -c -- "-X PATCH repos/gi-org-pl/x/issues/comments/4[12] " "$FAKE_LOG")" = 2 ] || { echo "FAIL edited comments not both retired"; failures=$((failures + 1)); }
+grep -q "api repos/gi-org-pl/x/issues/1/comments -F" "$FAKE_LOG" || { echo "FAIL no new comment after retiring both"; failures=$((failures + 1)); }
 
 # The inline threads of fixed findings: only the workflow's own threads of a
 # finding in the fixed set that nobody else replied to (review/resolve.py, run

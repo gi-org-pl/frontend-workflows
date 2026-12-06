@@ -82,9 +82,19 @@ set_label() { # outcome
   [ -z "$label" ] || gh api "repos/$REPO/issues/$PR_NUMBER/labels" -f "labels[]=$label" > /dev/null || true
 }
 
+# The newest marker comment (the one context/stored.py reads).
 comment_id() {
   gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id" | sed -n 1p
+    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id" | sed -n '$p'
+}
+
+# Takes a marker comment out of use: its marker is replaced, so no run reads
+# it again; its text and history stay on the pull request.
+retire_comment() { # comment id
+  local retired
+  retired=$(mktemp)
+  printf '%s\n%s\n' "<!-- gi-pre-check-retired -->" "This Pre-check comment is no longer read by the pre-check: it was edited by someone other than the workflow, or a newer one replaced it. The current result is in a newer comment." > "$retired"
+  gh api -X PATCH "repos/$REPO/issues/comments/$1" -F body=@"$retired" > /dev/null || true
 }
 
 # 0 when a ruleset on the base branch of the pull request requires at least
@@ -155,7 +165,7 @@ stored_record() {
 # The event time recorded in the Pre-check comment ("" when there is none).
 published_event_time() {
   gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | match(\"$STATE event_time=([0-9TZ:-]{20})\").captures[0].string" | sed -n 1p
+    --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .body | match(\"$STATE event_time=([0-9TZ:-]{20})\").captures[0].string" | sed -n '$p'
 }
 
 # Ends the run from inside the guard. Once this run has set its label, the
@@ -286,16 +296,27 @@ upsert_comment() {
     { sed -n 1p "$file"; echo "<!-- $STATE event_time=$EVENT_TIME fingerprint=${FINGERPRINT:-none} head=$HEAD_SHA base=${BASE_SHA:-none} outcome=${STORED_OUTCOME:-invalid} merge_base=${MERGE_BASE:-none} patches=${PATCHES:-none} config=${CONFIG:-none} reviewed=${REVIEWED:-$HEAD_SHA}$anchor -->"; [ -z "$record" ] || echo "$record"; sed -n '2,$p' "$file"; } > "$stamped"
     file="$stamped"
   fi
-  id=$(comment_id) || id=""
-  # A Pre-check comment someone else edited is never trusted again
-  # (context/stored.py): it is retired - its marker replaced, its history kept
-  # - and a new one takes its place, so that later runs can trust theirs.
-  if [ -n "$id" ] && { python3 "$STORED" "$REPO" "$PR_NUMBER" check; [ $? = 3 ]; }; then
-    retired=$(mktemp)
-    printf '%s\n%s\n' "<!-- gi-pre-check-retired -->" "This Pre-check comment was edited by someone other than the workflow, so the pre-check no longer reads it. The current result is in a newer comment." > "$retired"
-    gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$retired" > /dev/null || true
-    echo "::warning title=Pre-check::The Pre-check comment was edited by someone other than the workflow; it is retired and a new one is written."
-    id=""
+  # The comment to write to is the newest marker comment only the workflow
+  # wrote and edited (context/stored.py). Every other marker comment is
+  # retired - its marker replaced, its history kept: one someone else edited
+  # is never trusted again, and an older one would only hold a stale state.
+  # Without one, a new comment takes the place, so that later runs can trust
+  # theirs. If the comments cannot be judged, the newest is updated as before.
+  local listing cid trust
+  id=""
+  if listing=$(python3 "$STORED" "$REPO" "$PR_NUMBER" ids); then
+    while read -r cid trust; do
+      [[ "$cid" =~ ^[0-9]+$ ]] || continue
+      if [ "$trust" = trusted ]; then
+        [ -z "$id" ] || retire_comment "$id"
+        id=$cid
+      else
+        echo "::warning title=Pre-check::A Pre-check comment was edited by someone other than the workflow; it is retired, and the result goes into a comment the workflow alone writes."
+        retire_comment "$cid"
+      fi
+    done <<< "$listing"
+  else
+    id=$(comment_id) || id=""
   fi
   if [ -n "$id" ]; then
     gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$file" > /dev/null

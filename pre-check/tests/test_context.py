@@ -680,6 +680,17 @@ class CollectIncrementalTest(unittest.TestCase):
         self.assertEqual(scope["review"]["changed"], ["src/a.ts", "src/gone.ts", "src/new.ts", "src/old.ts"])
         self.assertEqual(self.collect(self.routes(head_files=[], status="identical"))[0]["review"]["changed"], [])
 
+    def test_names_only_a_merge_of_the_base_brought_in_are_not_changed(self):
+        # src/c.ts came in with a merge of the base branch only: a finding
+        # about it cannot be marked fixed by that merge.
+        head_files = [g("src/a.ts", OWN), g("src/c.ts", BASE_PATCH), g("src/d.ts", BASE_PATCH, status="removed")]
+        base_files = [g("src/c.ts", BASE_PATCH), g("src/d.ts", BASE_PATCH, status="removed")]
+        scope, _ = self.collect(self.routes(merge_base=NEW_MB, head_files=head_files, base_files=base_files))
+        self.assertEqual((scope["review"]["mode"], scope["review"]["changed"]), ("incremental", ["src/a.ts"]))
+        # A file both changed is given whole and counts as changed.
+        routes = self.routes(merge_base=NEW_MB, head_files=[g("src/a.ts", "mixed")], base_files=[g("src/a.ts", BASE_PATCH)])
+        self.assertEqual(self.collect(routes)[0]["review"]["changed"], ["src/a.ts"])
+
     def test_an_edited_comment_is_not_built_on(self):
         routes = self.routes()
         routes["graphql edits"] = fakes.edits({"__typename": "User", "login": "writer"})

@@ -60,10 +60,12 @@ commits; callers change nothing.
     diff does not list the same way (e.g. a rewrite whose patch since the reviewed commit is over the 150 KB cap)
     makes the run review in full instead of dropping out, and skipped lines count towards the limits. An earlier
     finding counts as fixed only when its file changed since (or, for one about the description, the description
-    changed); a description-only edit never drops a finding about code, and threads are resolved only for that set.
+    changed; the files are those of the increment, not what only a merge of the base branch brought in); a
+    description-only edit never drops a finding about code, and threads are resolved only for that set.
     A new finding with the place and title of an earlier one is that finding. The Pre-check comment is read only
     while the workflow alone wrote and edited it (its GraphQL edit history); a comment someone else edited is not
-    trusted - full review, no carry-over, no anchor, no passing review event - and is retired for a new one. A
+    trusted - full review, no carry-over, no anchor, no passing review event - and is retired for a new one; the
+    newest marker comment is the Pre-check comment, and every other one is retired. A
     carry-over re-anchors to the carried head. Callers must not let other workflows post pull request comments as
     `github-actions[bot]` from text a pull request controls (PROCESS.md, "What a calling repository must not do").
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review).
