@@ -3,7 +3,7 @@
 All notable changes to the workflows of this repository. Versions follow [the versioning
 policy](docs/INDEX.md#versioning).
 
-## Unreleased
+## 2.3.0 - 2026-12-06
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, and incremental reviews of new
 commits; callers change nothing.
