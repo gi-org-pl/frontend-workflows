@@ -17,6 +17,17 @@
 #                          its arguments, e.g. "storybook:build --quiet"
 #   ci.sh plan             SHARDS (1-8) TIMEOUT (1-40, the test step of
 #                          frontend-e2e); prints shards=[1,...] for $GITHUB_OUTPUT
+#   ci.sh unit-plan        EVENT_NAME AFFECTED_SCRIPT SHARDS (1-8) SHARD_SCRIPT
+#                          MERGE_SCRIPT FULL_SUITE_PATHS; run in the working
+#                          directory of a checkout with the parents of HEAD.
+#                          Chooses how the unit job runs and prints mode=
+#                          (affected, full or shards), reason=, base=, count=
+#                          and shards=[1,...] for $GITHUB_OUTPUT
+#   ci.sh unit             PACKAGE_MANAGER MODE BASE SHARD COUNT UNIT_SCRIPT
+#                          AFFECTED_SCRIPT SHARD_SCRIPT; runs the script of
+#                          the mode: the affected script with the base commit
+#                          as its last argument, the unit script, or the
+#                          shard script with --shard=SHARD/COUNT
 #   ci.sh playwright       PACKAGE_MANAGER; prints version=<Playwright version> for
 #                          $GITHUB_OUTPUT, read from the installed packages
 #   ci.sh browsers         PACKAGE_MANAGER BROWSERS ONLY_SHELL CACHE_HIT; installs the
@@ -38,6 +49,9 @@ die() {
 # $, `, ;, | or redirections.
 WORD='^[A-Za-z0-9@%+=:,./_-]+$'
 SCRIPT_NAME='^[A-Za-z0-9][A-Za-z0-9:._-]*$'
+# A path pattern of unit_full_suite_paths: the characters of WORD without
+# ':' (a pathspec starting with it would be magic), plus the glob ones.
+PATH_GLOB='^[]A-Za-z0-9@%+=,._*?![/-]+$'
 
 package_manager() {
   case "${PACKAGE_MANAGER:-}" in
@@ -165,6 +179,85 @@ cmd_plan() {
   echo "shards=[$list]"
 }
 
+# A pull request runs the affected tests when the caller has an affected
+# script and nothing in FULL_SUITE_PATHS changed; everything else runs the
+# full suite, in shards when SHARDS is over 1. The changes are those of the
+# merge commit GitHub checks out for a pull request against its first parent,
+# the base branch: exactly what merging the pull request would change.
+cmd_unit_plan() {
+  local shards="${SHARDS:-1}" mode reason base="" list i pattern patterns=()
+  [[ "$shards" =~ ^[1-8]$ ]] || die "unit_shards must be a whole number from 1 to 8, got '$shards'"
+  if [ "$shards" -gt 1 ]; then
+    [ -n "${SHARD_SCRIPT:-}" ] || die "unit_shards over 1 needs unit_shard_script"
+    [ -n "${MERGE_SCRIPT:-}" ] || die "unit_shards over 1 needs unit_merge_script"
+  fi
+
+  mode=full
+  if [ "${EVENT_NAME:-}" != pull_request ]; then
+    reason=event
+  elif [ -z "${AFFECTED_SCRIPT:-}" ]; then
+    reason=no-affected-script
+  elif ! git rev-parse --verify --quiet 'HEAD^2^{commit}' > /dev/null; then
+    reason=no-merge-commit
+  else
+    base=$(git rev-parse 'HEAD^1')
+    # Git's glob pathspecs, relative to the working directory: * stays
+    # within a directory, **/ matches any number of them.
+    local pathspecs=()
+    read -r -d '' -a patterns <<< "${FULL_SUITE_PATHS:-}" || true
+    for pattern in "${patterns[@]}"; do
+      [[ "$pattern" =~ $PATH_GLOB && "$pattern" != /* ]] ||
+        die "unit_full_suite_paths: '$pattern' is not allowed (a relative path of letters, digits, @%+=,._-/ and the glob characters *?[]!)"
+      [[ "/$pattern/" != */../* ]] || die "unit_full_suite_paths: '$pattern' leaves the working directory"
+      pathspecs+=(":(glob)$pattern")
+    done
+    local setup=() changed=""
+    if [ ${#pathspecs[@]} -gt 0 ]; then
+      changed=$(git diff --name-only --relative "$base" HEAD -- "${pathspecs[@]}") ||
+        die "git could not list the changes of the pull request"
+      [ -z "$changed" ] || mapfile -t setup <<< "$changed"
+    fi
+    if [ ${#setup[@]} -gt 0 ]; then
+      reason=setup
+      {
+        echo "The pull request changes the shared test setup (unit_full_suite_paths), so the full suite runs:"
+        printf '  %s\n' "${setup[@]}"
+      } >&2
+    else
+      mode=affected
+      reason=changes
+    fi
+  fi
+
+  if [ "$mode" = full ] && [ "$shards" -gt 1 ]; then mode=shards; fi
+  [ "$mode" = shards ] || shards=1
+  list=1
+  for ((i = 2; i <= shards; i++)); do list="$list,$i"; done
+  echo "mode=$mode"
+  echo "reason=$reason"
+  echo "base=$base"
+  echo "count=$shards"
+  echo "shards=[$list]"
+}
+
+cmd_unit() {
+  case "${MODE:-}" in
+    affected)
+      [[ "${BASE:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || die "the base commit '${BASE:-}' is not a commit id"
+      cmd_run "${AFFECTED_SCRIPT:-}" "$BASE"
+      ;;
+    full) cmd_run "${UNIT_SCRIPT:-}" ;;
+    shards)
+      [[ "${COUNT:-}" =~ ^[1-8]$ ]] || die "the shard count '${COUNT:-}' is not 1 to 8"
+      if ! [[ "${SHARD:-}" =~ ^[1-8]$ ]] || [ "$SHARD" -gt "$COUNT" ]; then
+        die "the shard '${SHARD:-}' is not 1 to $COUNT"
+      fi
+      cmd_run "${SHARD_SCRIPT:-}" "--shard=$SHARD/$COUNT"
+      ;;
+    *) die "unknown unit mode '${MODE:-}' (affected, full, shards)" ;;
+  esac
+}
+
 # The packages are released together, so the first one the project can
 # resolve names the browser builds. @playwright/test comes first: with pnpm's
 # isolated layout only the declared packages resolve from the project.
@@ -223,8 +316,10 @@ case "$command" in
   install) cmd_install ;;
   run) cmd_run "$@" ;;
   plan) cmd_plan ;;
+  unit-plan) cmd_unit_plan ;;
+  unit) cmd_unit ;;
   playwright) cmd_playwright ;;
   browsers) cmd_browsers ;;
   serve) cmd_serve "$@" ;;
-  *) die "unknown command '$command' (check, env, install, run, plan, playwright, browsers, serve)" ;;
+  *) die "unknown command '$command' (check, env, install, run, plan, unit-plan, unit, playwright, browsers, serve)" ;;
 esac
