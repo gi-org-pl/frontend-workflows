@@ -17,6 +17,8 @@ if [ "$(basename "$0")" = yarn ] && [ "${1:-}" = node ]; then
   exit 1
 fi
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
+# merge-reports writes the report and exits with 1 when a merged test failed.
+if [ -n "${FAKE_MERGED_REPORT:-}" ]; then mkdir -p playwright-report && touch playwright-report/index.html && exit 1; fi
 EOF
   chmod +x "$T/bin/$tool"
 done
@@ -90,12 +92,64 @@ check "env refuses a multi-line declaration" 1 "" env ENV_VARS=$'X<<EOF\nvalue\n
 check "env refuses a line without =" 1 "" env ENV_VARS='JUSTANAME' "$CI_SH" env
 
 # plan
-check "plan one shard" 0 "shards=[1]" env SHARDS=1 TIMEOUT=25 "$CI_SH" plan
-check "plan four shards" 0 "shards=[1,2,3,4]" env SHARDS=4 TIMEOUT=40 "$CI_SH" plan
+# plan: one test job per project and shard
+ONE_JOB='count=1
+multi=false
+shared_build=false
+matrix={"include":[{"name":"","project":"","shard":"","key":"all","browsers":""}]}'
+check "plan one shard" 0 "$ONE_JOB" env SHARDS=1 TIMEOUT=25 "$CI_SH" plan
+check "plan, the build stays in the only job" 0 "$ONE_JOB" \
+  env SHARDS=1 BUILD_SCRIPT=build BUILD_OUTPUT_PATH=build "$CI_SH" plan
+check "plan four shards" 0 'count=4
+multi=true
+shared_build=false
+matrix={"include":[{"name":"1/4","project":"","shard":"1/4","key":"1","browsers":"chromium firefox"},{"name":"2/4","project":"","shard":"2/4","key":"2","browsers":"chromium firefox"},{"name":"3/4","project":"","shard":"3/4","key":"3","browsers":"chromium firefox"},{"name":"4/4","project":"","shard":"4/4","key":"4","browsers":"chromium firefox"}]}' \
+  env SHARDS=4 TIMEOUT=40 BROWSERS="chromium firefox" "$CI_SH" plan
+check "plan, a job per project, the build shared" 0 'count=2
+multi=true
+shared_build=true
+matrix={"include":[{"name":"chromium","project":"chromium","shard":"","key":"chromium","browsers":"chromium"},{"name":"mobile-safari","project":"mobile-safari","shard":"","key":"mobile-safari","browsers":"chromium"}]}' \
+  env SHARDS=1 PROJECTS="chromium mobile-safari" BROWSERS=chromium BUILD_SCRIPT=build BUILD_OUTPUT_PATH=dist "$CI_SH" plan
+check "plan, projects in shards with a browser each" 0 'count=4
+multi=true
+shared_build=false
+matrix={"include":[{"name":"firefox 1/2","project":"firefox","shard":"1/2","key":"firefox-1","browsers":"firefox"},{"name":"firefox 2/2","project":"firefox","shard":"2/2","key":"firefox-2","browsers":"firefox"},{"name":"webkit 1/2","project":"webkit","shard":"1/2","key":"webkit-1","browsers":"webkit"},{"name":"webkit 2/2","project":"webkit","shard":"2/2","key":"webkit-2","browsers":"webkit"}]}' \
+  env SHARDS=2 PROJECTS=$'firefox\nwebkit\n' BROWSER_PER_PROJECT=true "$CI_SH" plan
+check "plan refuses a project with spaces or quotes" 1 "" env PROJECTS='chromium "x' "$CI_SH" plan
+check "plan refuses a project twice" 1 "" env PROJECTS="chromium chromium" "$CI_SH" plan
+check "plan refuses nine projects" 1 "" env PROJECTS="a b c d e f g h i" "$CI_SH" plan
+check "plan refuses a browser per project without projects" 1 "" env BROWSER_PER_PROJECT=true "$CI_SH" plan
+check "plan refuses a browser per project with browsers" 1 "" \
+  env PROJECTS=chromium BROWSERS=chromium BROWSER_PER_PROJECT=true "$CI_SH" plan
+check "plan refuses a browser per project for another name" 1 "" \
+  env PROJECTS="chromium mobile" BROWSER_PER_PROJECT=true "$CI_SH" plan
+check "plan refuses browsers with shell syntax" 1 "" env BROWSERS='chromium;id' "$CI_SH" plan
+check "plan refuses a build output without a build" 1 "" env SHARDS=2 BUILD_OUTPUT_PATH=build "$CI_SH" plan
+check "plan refuses a build output outside the directory" 1 "" \
+  env SHARDS=2 BUILD_SCRIPT=build BUILD_OUTPUT_PATH=../build "$CI_SH" plan
+check "plan refuses the working directory as the build output" 1 "" \
+  env SHARDS=2 BUILD_SCRIPT=build BUILD_OUTPUT_PATH=. "$CI_SH" plan
 check "plan refuses nine shards" 1 "" env SHARDS=9 "$CI_SH" plan
 check "plan refuses zero shards" 1 "" env SHARDS=0 "$CI_SH" plan
 check "plan refuses a timeout over 40" 1 "" env SHARDS=1 TIMEOUT=41 "$CI_SH" plan
 check "plan refuses a timeout of 0" 1 "" env SHARDS=1 TIMEOUT=0 "$CI_SH" plan
+
+# e2e: the script of one test job
+check "e2e, the only job runs the script as it is" 0 "yarn run e2e" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e "$CI_SH" e2e
+check "e2e, a project in shards" 0 "npm run e2e -- --project=webkit --shard=2/3 --reporter=list,blob" \
+  env PACKAGE_MANAGER=npm E2E_SCRIPT=e2e PROJECT=webkit SHARD=2/3 MULTI=true "$CI_SH" e2e
+check "e2e refuses a shard over the count" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e SHARD=4/3 "$CI_SH" e2e
+check "e2e refuses a project with shell syntax" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e PROJECT='x;id' "$CI_SH" e2e
+
+# merge-reports: nothing to merge passes; the exit code of a merge with
+# failed tests does not count, a merge that writes no report does
+mkdir -p "$T/blobs"
+check "merge-reports without blob reports" 0 "No blob report to merge in $T/blobs." \
+  env PACKAGE_MANAGER=yarn "$CI_SH" merge-reports "$T/blobs"
+touch "$T/blobs/report-1.zip"
+check "merge-reports fails without a report" 1 "" env PACKAGE_MANAGER=yarn "$CI_SH" merge-reports "$T/blobs"
+check "merge-reports keeps the report of failed tests" 0 "npx --no -- playwright merge-reports --reporter=html $T/blobs" \
+  env PACKAGE_MANAGER=yarn FAKE_MERGED_REPORT=1 "$CI_SH" merge-reports "$T/blobs"
 
 # unit-plan: a pull request checked out as GitHub does, a merge commit whose
 # first parent is the base branch.

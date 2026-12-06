@@ -6,7 +6,7 @@ keeps only a short caller and its own deployment:
 - [`frontend-ci.yml`](../../.github/workflows/frontend-ci.yml) - lint, typecheck, unit tests with a coverage comment,
   the build and the Storybook build, each a job of its own.
 - [`frontend-e2e.yml`](../../.github/workflows/frontend-e2e.yml) - the Playwright suite, with the browsers cached and
-  the report kept when a run fails, optionally split into shards.
+  the report kept when a run fails, optionally split into jobs per project and shard.
 
 Neither deploys anything. Publishing (GitHub Pages, npm) stays in the caller's own workflows, and so does
 `frontend-pre-check.yml`, which has [its own docs](../pre-check/PROCESS.md).
@@ -129,8 +129,13 @@ there: a check that needs one gets a named secret input in a new version of thes
 
 | Job | Does |
 | --- | --- |
-| `plan` | checks `shards` and `timeout_minutes` and lists the shards |
-| `e2e`, or `e2e 1/3`, `e2e 2/3`, ... with shards | sets up the repository like `frontend-ci`, runs `build_script` if set, installs the Playwright browsers, starts the app with `start_script` if set, runs `e2e_script` (with `--shard=i/n` when sharded) and, when the run fails, uploads `playwright-report/` and `test-results/` as the artifact `playwright-report` (`playwright-report-<i>` per shard) |
+| `plan` | checks the inputs and lists the test jobs ([below](#e2e-tests-in-several-jobs)) |
+| `e2e build` | only with more than one test job and `build_output_path`: runs `build_script` once and uploads `build_output_path` as the artifact `e2e-build` |
+| `e2e (all)`, or `e2e 1/3`, `e2e chromium`, `e2e chromium 1/2`, ... | sets up the repository like `frontend-ci`, runs `build_script` if set (or takes the shared build), installs the Playwright browsers, starts the app with `start_script` if set and runs `e2e_script`. A single job uploads `playwright-report/` and `test-results/` as the artifact `playwright-report` when it fails; one of several uploads its blob report as `e2e-blob-<project>-<shard>` |
+| `e2e` | passes when every job before it passed; when one of several test jobs failed, merges their blob reports into one HTML report, the artifact `playwright-report` |
+
+The check to require is `e2e`, named after the caller's job: with a caller job `Test E2E`, it is `Test E2E / e2e`,
+whatever the number of test jobs.
 
 The browsers are cached by the installed Playwright version (of `@playwright/test`, else `playwright` or
 `playwright-core`), `browsers` and `only_shell`. On a cache hit only their system dependencies are installed
@@ -143,7 +148,33 @@ The app under test is served either by the Playwright configuration (`webServer`
 
 The time limits are on the steps - set up 10 minutes, build 15, browsers 10, start 5, tests `timeout_minutes` - so a
 step that runs out of time fails the job, which is then reported as a failure. The job's own limit, 90 minutes, sits
-above their sum and never ends a run: a job stopped by its own limit is marked cancelled.
+above their sum and never ends a run: a job stopped by its own limit is marked cancelled. `timeout_minutes` applies
+to each test job, so with several jobs it can be set lower than for the whole suite.
+
+### e2e tests in several jobs
+
+A suite that runs longer than its time limit is split into jobs that run side by side, instead of raising the limit:
+
+- **Per project** (`projects`). Each Playwright project named there runs in jobs of its own with
+  `--project=<name>`, such as `chromium firefox webkit`. A name with spaces cannot be selected this way. With
+  `browser_per_project`, a job installs only the browser of its project (the projects must be named `chromium`,
+  `firefox` or `webkit`), which shortens the install of the system dependencies.
+- **Shards** (`shards`). The suite, or each project of `projects`, is split into `shards` jobs with `--shard=i/n`.
+  Playwright splits by test, evenly when the configuration has `fullyParallel: true`; without it, by file.
+
+The jobs are the product of the two: `projects: chromium firefox webkit` and `shards: 2` give six jobs,
+`e2e chromium 1/2` to `e2e webkit 2/2`. With more than one job, each runs with `--reporter=list,blob` appended, so
+the log shows each test and the job writes a blob report, which carries the traces and screenshots of its tests.
+This replaces the reporters of the Playwright configuration in those jobs; Playwright takes the last `--reporter`,
+so one in `e2e_script` has no effect there. When a test job fails, the `e2e` job merges the blob reports of all of
+them with `playwright merge-reports --reporter=html` into one report, uploaded as `playwright-report` like the
+report of a single job. With the defaults there is one job, `e2e (all)`, which runs `e2e_script` as it is.
+
+Each test job sets up its own runner, so a split adds about two minutes of setup per job: the dependencies, the
+browsers, and the build when the Playwright configuration builds the app in its `webServer` command. When the
+workflow builds the app (`build_script`), `build_output_path` names the output, such as `build` or `dist`: the
+`e2e build` job then builds it once and every test job downloads it into the same place instead of building again.
+Files keep their content but not their permissions.
 
 ### Inputs of frontend-e2e
 
@@ -153,14 +184,17 @@ above their sum and never ends a run: a job stopped by its own limit is marked c
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `build_script` | empty | script run before the tests, such as `build`; empty when the Playwright configuration builds |
+| `build_output_path` | empty | the output of `build_script`, relative to `working_directory`, such as `build`; with more than one test job the app is built once and shared with them; empty: every job builds |
 | `start_script` | empty | script that serves the app in the background, such as `preview`; empty when `webServer` serves it |
 | `start_url` | empty | address that answers once `start_script` serves the app, such as `http://localhost:4173` |
 | `e2e_script` | `e2e` | the Playwright script with its arguments, such as `e2e --project=chromium` |
 | `browsers` | empty | browsers to install, such as `chromium firefox webkit`; empty: Playwright's default set |
 | `only_shell` | `true` | install the headless shell of Chromium instead of the full browser |
-| `shards` | `1` | jobs the suite is split into (1-8); each gets `--shard=i/n` |
-| `timeout_minutes` | `25` | time limit of the test step (1-40) |
-| `report_retention_days` | `7` | days the report of a failed run is kept |
+| `projects` | empty | newline- or space-separated Playwright projects, each run in jobs of its own with `--project=<name>` (at most 8); empty: every job runs all projects |
+| `browser_per_project` | `false` | with `projects` named `chromium`, `firefox` or `webkit`: each job installs only the browser of its project; `browsers` stays empty |
+| `shards` | `1` | jobs the suite, or each project of `projects`, is split into (1-8); each gets `--shard=i/n` |
+| `timeout_minutes` | `25` | time limit of the test step of each test job (1-40) |
+| `report_retention_days` | `7` | days the report of a failed run is kept; the blob reports and a shared build are kept for 1 day |
 
 ### Permissions and secrets of frontend-e2e
 
@@ -245,8 +279,9 @@ jobs:
 ### mypolitics-app
 
 Pull requests run the affected unit tests; the full suite runs on `main` in four shards. The e2e suite runs once a
-day on `main` and by hand, not on pull requests; its caller keeps its own jobs that decide whether to run and that
-report a failure, and calls `frontend-e2e` for the suite. The Playwright configuration builds and serves the app.
+day on `main`, by hand and on pull requests with the `e2e` label; its caller keeps its own jobs that decide whether to
+run and that report a failure, and calls `frontend-e2e` for the suite. The Playwright configuration builds and serves
+the app. The suite runs in six jobs, each browser in two shards.
 
 ```yaml
 jobs:
@@ -279,7 +314,10 @@ jobs:
     uses: gi-org-pl/frontend-workflows/.github/workflows/frontend-e2e.yml@<full commit SHA> # vX.Y.Z
     with:
       install_args: --network-concurrency 1
-      timeout_minutes: 25
+      projects: chromium firefox webkit
+      browser_per_project: true
+      shards: 2
+      timeout_minutes: 15
 ```
 
 ### athena
@@ -303,7 +341,8 @@ jobs:
 
 `frontend-ci/tests/test_ci.sh` runs `ci.sh` against fake package managers: the command each input leads to, and the
 inputs it refuses (shell syntax, paths outside the repository, reserved environment names, out-of-range shards and
-time limits), and the unit plan of pull requests built as Git repositories with a merge commit.
+time limits), the test jobs `plan` lists for projects and shards, the merge of the blob reports, and the unit plan of
+pull requests built as Git repositories with a merge commit.
 `frontend-ci/tests/test_coverage_comment.mjs` checks the totals the coverage comment reads and the text it writes.
 The `ci` workflow runs them with actionlint and shellcheck. The workflows themselves are verified by the callers' pull
 requests that adopt a new version.

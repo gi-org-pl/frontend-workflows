@@ -6,7 +6,8 @@ policy](docs/INDEX.md#versioning).
 ## Unreleased
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, incremental reviews of new
-commits, and affected unit tests and shards in `frontend-ci`; callers change nothing.
+commits, affected unit tests and shards in `frontend-ci`, and e2e jobs per project and shard in `frontend-e2e`;
+callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -86,6 +87,20 @@ commits, and affected unit tests and shards in `frontend-ci`; callers change not
     the shards and the reason) and comes from `frontend-ci/coverage-comment.mjs` of this repository in place of
     kcjpop/coverage-comments, whose comments it removes. Still no code of the pull request in that job.
   Details: [docs/ci/CI.md](docs/ci/CI.md#unit-tests-affected-tests-and-shards).
+- **`frontend-e2e.yml`: the suite in jobs per project and shard, one `e2e` check.** New optional inputs; with the
+  defaults a caller runs `e2e_script` in one job as before.
+  - `projects`: each Playwright project named there runs in jobs of its own with `--project=<name>`;
+    `browser_per_project` installs only that project's browser. `shards` now splits each project, so the jobs are
+    projects times shards (`e2e chromium 1/2`, ...).
+  - With more than one job, each adds `--reporter=list,blob` and uploads its blob report; when a job fails, the `e2e`
+    job merges them with `playwright merge-reports` into one HTML report, the artifact `playwright-report`. This
+    replaces the per-shard artifacts `playwright-report-<i>` of `shards` over 1.
+  - `build_output_path`: with more than one job, a `build_script` build runs once in a new `e2e build` job and is
+    shared with the test jobs as an artifact, instead of a build per job.
+  - Jobs: the test jobs are now `e2e (all)` (one job) or `e2e <project> <i>/<n>`, and the new job `e2e` is the check
+    to require, whatever the number of jobs; it passes when every job before it passed. A ruleset that required the
+    old single `e2e` job needs no change.
+  Details: [docs/ci/CI.md](docs/ci/CI.md#e2e-tests-in-several-jobs).
 
 ## 2.2.0 - 2026-11-05
 
