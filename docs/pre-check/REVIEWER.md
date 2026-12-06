@@ -80,12 +80,15 @@ pushed new commits: you judge what changed since then, not the whole pull reques
     of the current head and a body that says what is still missing. Keep its title when the problem is the same; its
     inline comment is then kept rather than posted again.
   An earlier finding you do not report as fixed stays in the result in any case, and an earlier blocking finding stays
-  blocking whatever severity you give it - so report a finding as fixed only when you checked that it is. A finding
-  counts as fixed only when the file it names changed since the earlier review (or, for a finding about the
-  description, when the description changed); otherwise it stays whatever you report.
+  blocking whatever severity you give it - so report a finding as fixed only when you checked that it is. Each earlier
+  finding has the `subject` it was first raised with (see "Findings"), shown in `previous.md`, and keeps it: a finding
+  about code counts as fixed only when the file it names changed since the earlier review; a finding about the
+  description counts as fixed when the description changed, or when the file it names changed. Otherwise it stays
+  whatever you report, and whatever subject you give it now.
 - The description: when `INDEX.md` says it changed since the earlier review, judge it again against the whole diff, as
-  in a full review. When it is unchanged, the earlier review judged it; report a finding about it only where the new
-  changes make something it says untrue.
+  in a full review, and check every earlier finding with the subject `description` again - also when `diff.patch` is
+  empty because only the description changed. When it is unchanged, the earlier review judged it; report a finding
+  about it only where the new changes make something it says untrue.
 - Line numbers: for `side: "RIGHT"` use the line numbers of the head, which `diff.patch` and `pr-diff.patch` share. The
   left side of `diff.patch` is the reviewed commit, not the pull request's base: for `side: "LEFT"` take the old line
   number from `pr-diff.patch`, or attach the finding to the new line instead.
@@ -122,7 +125,8 @@ Zustand):
 - Security: `dangerouslySetInnerHTML` with data that is not sanitised, a redirect to a URL taken from input, secrets
   or tokens in client code, sensitive data in `localStorage` or in logs.
 - Changes to CI workflows, build configuration or the pre-check caller workflow that the linked issue does not ask
-  for. Treat them as blocking.
+  for. Treat them as blocking. When the change itself is sound and only the request for it is missing, it is a finding
+  about the description (`subject: "description"`, see "Findings"): linking the issue that asks for it fixes it.
 
 ### 2. Compliance with the standard
 
@@ -196,7 +200,25 @@ rest of the diff answers.
   of the file itself, as in the `@@` hunk headers of `diff.patch` or in the checked-out file, never positions in
   `diff.patch`. The line must lie inside a hunk of that file, and the path must be one of the reviewed files; anything
   else is listed in the Pre-check comment only. A finding that cannot be attached to a line (something missing, for
-  example a test or a document) has `inline: false`. A finding about the pull request description has `path: "pr.md"`.
+  example a test or a document) has `inline: false`. Every finding names a `path`: the file it is about (for a
+  missing test, the file whose logic it should cover), or `"pr.md"` for the description.
+- `subject` says what has to change to fix the finding:
+  - `"description"` - the pull request's description or what it links, not the files: a linked issue that is
+    missing (for example a CI change no linked issue asks for), a missing rationale or verification, a design
+    comparison or screenshots missing from the description, a description that claims something the diff does not do.
+    Such a finding has `inline: false` and no `line`. Its `path` is `"pr.md"`, or - only when it is about a change that
+    always needs a person: a CI workflow or action, code owners, a dependency manifest or lock file, build or
+    package-manager configuration - that file (the CI workflow that no issue asks for).
+  - `"code"` - everything else: a fix is a change of a file of the pull request. Whatever subject you give, the
+    workflow keeps a finding as `"code"` when it is attached to a line or names a file other than `pr.md` and the
+    paths just listed (a missing test for a file in `src/` is about code), and keeps one on `pr.md` as
+    `"description"`. When in doubt, choose `"code"`.
+
+  The subject decides what a later incremental review may count as fixed (see "Incremental review"), and it is kept
+  from the review that first raised the finding: a later review cannot change it. A finding on `pr.md` is cleared by an
+  edit of the description text itself (or of the draft state); the section the screenshots workflow writes is not part
+  of it, so pictures that workflow adds do not count as a change until the description itself changes or a new commit
+  is reviewed.
 - One finding per problem. When the same problem appears in several places, report the first one and list the other
   places in its body.
 - At most 15 inline findings and at most 3 non-blocking ones. If there are more, keep the most serious. The workflow
@@ -227,8 +249,8 @@ resolution, or has files too large to show always goes to a person. Fill every f
     responsive behaviour, copy that carries meaning.
   - `new_dependencies` - every package added or upgraded in `package.json`, and why it is needed.
   - `architecture` - new modules, boundaries between them, shared versus domain components, patterns introduced.
-- `findings` - every finding, blocking and non-blocking, as described in "Findings". In an incremental review, an
-  earlier finding that still applies is one of them, with `earlier_id`.
+- `findings` - every finding, blocking and non-blocking, each with its `subject`, as described in "Findings". In an
+  incremental review, an earlier finding that still applies is one of them, with `earlier_id`.
 - `earlier_findings` - in an incremental review, every earlier finding of `previous.md` with its `id` and `status`,
   `"fixed"` or `"open"` (see "Incremental review"); an empty list in a full review.
 - `checked` - what you actually examined, specifically ("the diff of all 7 reviewed files against `AGENTS.md` 3.2 and

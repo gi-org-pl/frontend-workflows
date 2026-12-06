@@ -159,12 +159,12 @@ mk_result '[]'
 check "clean passes" 0 report
 labelled "pre-check: clean" || { echo "FAIL clean label"; failures=$((failures + 1)); }
 
-mk_result '[{"severity":"non-blocking","path":"src/a.ts","title":"t","body":"advisory body","inline":false}]'
+mk_result '[{"severity":"non-blocking","subject":"code","path":"src/a.ts","title":"t","body":"advisory body","inline":false}]'
 check "advisory passes" 0 report
 labelled "pre-check: advisory" || { echo "FAIL advisory label"; failures=$((failures + 1)); }
 posted_has "advisory body" || { echo "FAIL advisory body in the comment"; failures=$((failures + 1)); }
 
-mk_result '[{"severity":"blocking","path":"src/a.ts","title":"t","body":"blocking body","inline":true,"line":2}]'
+mk_result '[{"severity":"blocking","subject":"code","path":"src/a.ts","title":"t","body":"blocking body","inline":true,"line":2}]'
 check "a blocking finding fails" 1 report
 posted_has "blocking body" || { echo "FAIL blocking body in the comment"; failures=$((failures + 1)); }
 
@@ -221,7 +221,7 @@ posted_has "The check fails until a person who can write to the repository, othe
 check "needs a person when the rules cannot be read fails" 1 env FAKE_FAIL="rules/branches" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/scope.json' COVERAGE=partial bash '$HERE/report.sh' report"
 posted_has "## Pre-check: ⚠️ needs a person (the reviewer did not read the whole diff)" || { echo "FAIL human headline"; failures=$((failures + 1)); }
 
-mk_result '[{"severity":"non-blocking","path":"src/a.ts","title":"t","body":"password = hunter2hunter2x","inline":false}]'
+mk_result '[{"severity":"non-blocking","subject":"code","path":"src/a.ts","title":"t","body":"password = hunter2hunter2x","inline":false}]'
 check "a credential-like output is withheld and needs a person" 0 report
 posted_has "the reviewer's output was withheld" || { echo "FAIL withheld headline"; failures=$((failures + 1)); }
 if posted_has "hunter2"; then echo "FAIL leaked value published"; failures=$((failures + 1)); fi
@@ -364,7 +364,7 @@ check "incremental: an earlier finding reported fixed is gone, and the result pa
 labelled "pre-check: clean" || { echo "FAIL fixed earlier finding still counted"; failures=$((failures + 1)); }
 # shellcheck disable=SC2016 # Markdown backticks, not an expansion
 posted_has 'Fixed since `ccccccc` (1)' || { echo "FAIL fixed list"; failures=$((failures + 1)); }
-mk_result '[{"severity":"non-blocking","path":"src/a.ts","title":"old bug, moved","body":"b","inline":false,"earlier_id":"0123456789abcdef"}]'
+mk_result '[{"severity":"non-blocking","subject":"code","path":"src/a.ts","title":"old bug, moved","body":"b","inline":false,"earlier_id":"0123456789abcdef"}]'
 check "incremental: an earlier blocking finding given again as minor still blocks" 1 incremental
 mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
 check "incremental: a stored result of another head publishes nothing" 1 incremental FAKE_STORED="$HEAD_SHA clean $FP $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $RECORD_HASH"
@@ -375,6 +375,41 @@ check "incremental: another record publishes nothing" 1 incremental FAKE_RECORD=
 check "incremental: a stored result without a record publishes nothing" 1 incremental FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD none"
 check "incremental: an unreadable Pre-check comment publishes nothing" 1 incremental FAKE_FAIL="issues/1/comments?per_page=100"
 [ ! -e "$FAKE_POSTED" ] || { echo "FAIL published without the stored result"; failures=$((failures + 1)); }
+
+# A finding about the description (gi-org-pl/mypolitics-app#598): the earlier
+# review raised "CI workflow change not requested by a linked issue" on the
+# workflow file; the author linked an issue in the description, and the run
+# on the same head reviewed an empty increment with the changed description.
+echo '{"complete": true, "findings": [{"id": "00112233445566ff", "severity": "blocking", "subject": "description", "path": ".github/workflows/frontend-pre-check.yml", "side": "RIGHT", "title": "CI workflow change not requested by a linked issue", "body": "b", "inline": false}]}' > "$T/ci-evaluation.json"
+read -r CI_HASH CI_PAYLOAD < <(python3 "$HERE/contracts.py" record "$T/ci-evaluation.json" | tr -d '
+')
+jq --arg since "$HEAD_SHA" --arg record "$CI_HASH" '.review = {mode: "incremental", since: $since, reason: "", record: $record, description_changed: true, lines: 0, files: [], whole: [], earlier: 1, changed: []}' "$T/scope.json" > "$T/ci-scope.json"
+described() { # env assignments
+  env FAKE_STORED="$HEAD_SHA changes $(printf '5%.0s' $(seq 64)) $BASE_SHA $MB $PATCHES $CONFIG $HEAD_SHA $CI_HASH" FAKE_RECORD="<!-- gi-pre-check-findings $CI_PAYLOAD -->"     EVENT_TIME=2026-10-21T10:00:00Z "$@" bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/ci-scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+}
+mk_result '[]' '[{"id":"00112233445566ff","status":"fixed"}]'
+check "description: a finding about it is fixed by an edit of the description alone (#598)" 0 described
+labelled "pre-check: clean" || { echo "FAIL description finding still counted"; failures=$((failures + 1)); }
+# shellcheck disable=SC2016 # Markdown backticks, not an expansion
+posted_has 'Fixed since `aaaaaaa` (1)' || { echo "FAIL description finding not listed as fixed"; failures=$((failures + 1)); }
+posted_has "0 changed line(s) in 0 file(s)" || { echo "FAIL empty increment not reviewed"; failures=$((failures + 1)); }
+mk_result '[]'
+check "description: not reported fixed, it still blocks" 1 described
+labelled "pre-check: changes" || { echo "FAIL open description finding dropped"; failures=$((failures + 1)); }
+# The abuse case: the reviewer of the later run is made to call the earlier
+# code finding a description finding and to report it fixed, and only the
+# description changed. The subject it was first raised with decides.
+jq '.review.changed = [] | .review.description_changed = true | .review.lines = 0 | .review.files = []' "$T/inc-scope.json" > "$T/inc-desc-scope.json"
+described_only() { # env assignments
+  env FAKE_STORED="$OLD_HEAD changes $FP $BASE_SHA $MB $PATCHES $CONFIG $OLD_HEAD $RECORD_HASH" FAKE_RECORD="$RECORD_LINE" EVENT_TIME=2026-10-21T10:00:00Z "$@"     bash -c "RESULT_FILE='$T/result.json' SCOPE_FILE='$T/inc-desc-scope.json' COVERAGE=full bash '$HERE/report.sh' report"
+}
+mk_result '[{"severity":"non-blocking","subject":"description","path":"pr.md","title":"old bug","body":"b","inline":false,"earlier_id":"0123456789abcdef"}]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "description: a code finding relabelled as one is not dropped by a description edit" 1 described_only
+labelled "pre-check: changes" || { echo "FAIL relabelled code finding dropped"; failures=$((failures + 1)); }
+if posted_has "Fixed since"; then echo "FAIL relabelled code finding listed as fixed"; failures=$((failures + 1)); fi
+mk_result '[]' '[{"id":"0123456789abcdef","status":"fixed"}]'
+check "description: a code finding reported fixed after a description edit alone still blocks" 1 described_only
+
 # shellcheck disable=SC2016 # Markdown backticks, not an expansion
 STORED_WITH_RECORD=$(printf '%s\n' "$STORED_COMMENT" | sed "2a\\
 $RECORD_LINE")

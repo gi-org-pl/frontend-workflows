@@ -3,6 +3,26 @@
 All notable changes to the workflows of this repository. Versions follow [the versioning
 policy](docs/INDEX.md#versioning).
 
+## Unreleased (after 2.3.0)
+
+Patch: callers change nothing; adopting it is a bump of the pinned SHA, and the first run after the bump reviews in
+full.
+
+- **`frontend-pre-check.yml`: a finding about the description is cleared by fixing the description.** On
+  gi-org-pl/mypolitics-app#598 the pre-check raised "CI workflow change not requested by a linked issue" on the
+  workflow file; the author linked the issue in the description, and the incremental review that followed (0 changed
+  lines, the description changed) reported it fixed but kept it blocking, because its file had not changed - only a
+  re-run cleared it. Every finding now has a `subject`, `code` or `description` (a new required field of the
+  reviewer's output): a description finding counts as fixed when the description changed, or when the file it names
+  changed; a code finding still only when its file changed. The subject is decided when the finding is first raised -
+  one that points at `pr.md` is always `description`; one the reviewer calls `description` stays so only when it names
+  a path that always needs a person (CI, code owners, dependencies, build configuration) and is not attached to a
+  line; everything else is `code` - stored in the record of findings, and never changed by a later review, so a
+  reviewer fooled by text in a later push cannot turn a code finding into one a description edit drops. Every finding
+  now names a path (`minLength: 1`). The reviewer is told to check every earlier description finding
+  again whenever the description changed, also when the increment is empty. Details:
+  [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review), "What a finding is about".
+
 ## Unreleased
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, and incremental reviews of new

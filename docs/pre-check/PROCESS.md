@@ -593,11 +593,12 @@ the same:
   - an earlier finding stays in the result unless the reviewer reports it fixed and does not give it again; one it
     does not mention at all is carried forward with a fixed text and without a link to a line (its line numbers are
     those of an older commit),
-  - "fixed" counts only when what the finding is about changed since the reviewed commit: its file is among the names
-    of the increment - the pull request's own changes since then, both names of a rename, removed files, and the
-    files given whole; not what only a merge of the base branch brought in (`review.changed` in the scope) - or, for a
-    finding about the description (`path: "pr.md"`), the description changed. Otherwise the finding
-    stays, whatever the reviewer says - a description-only edit never drops a finding about code,
+  - "fixed" counts only when what the finding is about changed since the reviewed commit, by the subject the finding
+    was first raised with (see "What a finding is about" below): for a finding about **code**, its file is among the
+    names of the increment - the pull request's own changes since then, both names of a rename, removed files, and the
+    files given whole; not what only a merge of the base branch brought in (`review.changed` in the scope); for a
+    finding about the **description**, the description changed, or the file it names is among those names. Otherwise
+    the finding stays, whatever the reviewer says - a description-only edit never drops a finding about code,
   - an earlier blocking finding stays blocking, whatever severity it is given now,
   - the new findings count as in a full review; an id that is not one of the earlier findings counts for nothing, and
     a new finding at the place and with the title of an earlier one (the same fingerprint) is that earlier finding,
@@ -606,8 +607,50 @@ the same:
 
   A finding given again keeps its id, so its inline comment is found among those already posted and is not posted
   again: its thread stays. The earlier findings reported fixed are listed under "Fixed since `<commit>`".
+- **What a finding is about.** Every finding has a `subject`: `code` - fixed by changing a file of the pull request -
+  or `description` - fixed by editing the description or what it links: an issue that is missing (a CI change no
+  linked issue asks for), a missing rationale or verification, a design comparison missing from the description, a
+  description that claims what the diff does not do. Without it, a finding about the description that names a file -
+  "CI workflow change not requested by a linked issue" on the workflow file, as on gi-org-pl/mypolitics-app#598 -
+  could not be cleared by the incremental review that followed the fix: the author linked an issue, the next run
+  reviewed 0 changed lines with the changed description, the reviewer reported the finding fixed, and it was carried
+  forward because its file had not changed; only a re-run cleared it. The reviewer gives the subject
+  ([REVIEWER.md](REVIEWER.md), "Findings"); `review/evaluate.py` and `contracts.py` decide what is kept:
+  - **When it is first raised**, in a full or an incremental review, a finding that points at `pr.md` is about the
+    description. One the reviewer calls `description` that names a file is kept as such only when that file is one of
+    the paths that always need a person (`HUMAN_REVIEW` in `context/diff.py`: CI workflows and actions, code owners,
+    dependency manifests and lock files, build and package-manager configuration - the changes a linked issue has to
+    ask for) and the finding is not attached to a line (no `line`, not `inline`). Anything else is `code`: a finding
+    about any other file - "missing tests" for a file in `src/` - or one the reviewer can attach to a line of the diff
+    is about that code. Every finding names a path (`minLength: 1` in the schema): a code finding without one could
+    never be fixed by a change of its file.
+  - **What clears a description finding.** One on `pr.md` is cleared by an edit of the description text itself (or of
+    the draft state): the description fingerprint, which decides whether it changed, leaves out the section the
+    screenshots workflow writes, so pictures that workflow adds do not count until the description itself changes or
+    a new commit is reviewed. One on a file of `HUMAN_REVIEW` is cleared by that as well, or by a change of the file.
+  - **It never changes afterwards.** The subject is stored in the record of findings and travels with the finding:
+    when a later review gives the finding again (by `earlier_id` or by the same place and title), or carries it
+    forward, the stored subject is kept, whatever subject the later reviewer gives. A record of an older version without
+    the field reads as that version decided, from the path alone.
+  - **The trust argument.** The text the reviewer reads is attacker-influenced, and prompt injection is assumed to work
+    sometimes (see "Threat model"); the pre-check is not the gate a malicious author has to pass - a person's approval
+    is. What the incremental review must not do is make it easier to get rid of a finding than a full review does,
+    or let a finding that a reviewer once raised be talked away later. A run that an author's text fools can omit any
+    finding of its own, in a full review as well; that is not new. What the author controls after seeing a finding is
+    the next run: the subject fixed at the first raise takes away the lever of that run - a reviewer fooled there
+    cannot turn the code finding into a description finding, so editing only the description still leaves it standing,
+    and only a change of its file (or a full review, as before) can clear it. To relabel a code finding, the author
+    would have had to fool the run that first raised it - which could just as well have left it out. A description
+    finding, on the other hand, may be cleared by a description edit, and also by a change of the file it names; both
+    are what fix it. The path and line rules bound even the first raise: a description finding can only name the
+    description or a change a linked issue has to ask for, never application code, and a reviewer that attaches a
+    finding to a line cannot file it as a description finding by mistake.
+  - **An empty increment.** An edit of the description alone starts a run on the same head: the gate builds on the
+    stored review (the compare says "identical"), the increment has no files, and the reviewer gets `diff.patch` empty,
+    the whole diff as context and `INDEX.md` saying that the description changed and that every earlier finding about
+    the description is to be checked again. The tests cover this path from the collector to the published comment.
 - **The record of findings.** A complete review stores, as the third hidden line of the Pre-check comment, the id,
-  severity, file, line, side and title of each finding of its result - compressed and base64-encoded, so that nothing
+  severity, subject, file, line, side and title of each finding of its result - compressed and base64-encoded, so that nothing
   in it can end the HTML comment - and its fingerprint in the state line (`findings=`). The display cap of the comment
   leaves room for it within GitHub's limit; a record over 10 000 characters is not stored, and the next run reviews in
   full. A carried-over result keeps its record and is re-anchored to the carried head (its merge base and
