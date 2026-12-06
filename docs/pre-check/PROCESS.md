@@ -617,9 +617,17 @@ the same:
   forward because its file had not changed; only a re-run cleared it. The reviewer gives the subject
   ([REVIEWER.md](REVIEWER.md), "Findings"); `review/evaluate.py` and `contracts.py` decide what is kept:
   - **When it is first raised**, in a full or an incremental review, a finding that points at `pr.md` is about the
-    description; one the reviewer calls `description` is kept as such only when it is not attached to a line (no
-    `line`, not `inline`); anything else is `code`. A finding the reviewer can attach to a line of the diff is about
-    that code.
+    description. One the reviewer calls `description` that names a file is kept as such only when that file is one of
+    the paths that always need a person (`HUMAN_REVIEW` in `context/diff.py`: CI workflows and actions, code owners,
+    dependency manifests and lock files, build and package-manager configuration - the changes a linked issue has to
+    ask for) and the finding is not attached to a line (no `line`, not `inline`). Anything else is `code`: a finding
+    about any other file - "missing tests" for a file in `src/` - or one the reviewer can attach to a line of the diff
+    is about that code. Every finding names a path (`minLength: 1` in the schema): a code finding without one could
+    never be fixed by a change of its file.
+  - **What clears a description finding.** One on `pr.md` is cleared by an edit of the description text itself (or of
+    the draft state): the description fingerprint, which decides whether it changed, leaves out the section the
+    screenshots workflow writes, so pictures that workflow adds do not count until the description itself changes or
+    a new commit is reviewed. One on a file of `HUMAN_REVIEW` is cleared by that as well, or by a change of the file.
   - **It never changes afterwards.** The subject is stored in the record of findings and travels with the finding:
     when a later review gives the finding again (by `earlier_id` or by the same place and title), or carries it
     forward, the stored subject is kept, whatever subject the later reviewer gives. A record of an older version without
@@ -634,8 +642,9 @@ the same:
     and only a change of its file (or a full review, as before) can clear it. To relabel a code finding, the author
     would have had to fool the run that first raised it - which could just as well have left it out. A description
     finding, on the other hand, may be cleared by a description edit, and also by a change of the file it names; both
-    are what fix it. The line rule keeps the honest case honest: a reviewer that attaches a finding to a line cannot
-    file it as a description finding by mistake.
+    are what fix it. The path and line rules bound even the first raise: a description finding can only name the
+    description or a change a linked issue has to ask for, never application code, and a reviewer that attaches a
+    finding to a line cannot file it as a description finding by mistake.
   - **An empty increment.** An edit of the description alone starts a run on the same head: the gate builds on the
     stored review (the compare says "identical"), the increment has no files, and the reviewer gets `diff.patch` empty,
     the whole diff as context and `INDEX.md` saying that the description changed and that every earlier finding about

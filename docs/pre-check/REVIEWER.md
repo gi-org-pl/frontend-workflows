@@ -200,19 +200,25 @@ rest of the diff answers.
   of the file itself, as in the `@@` hunk headers of `diff.patch` or in the checked-out file, never positions in
   `diff.patch`. The line must lie inside a hunk of that file, and the path must be one of the reviewed files; anything
   else is listed in the Pre-check comment only. A finding that cannot be attached to a line (something missing, for
-  example a test or a document) has `inline: false`.
+  example a test or a document) has `inline: false`. Every finding names a `path`: the file it is about (for a
+  missing test, the file whose logic it should cover), or `"pr.md"` for the description.
 - `subject` says what has to change to fix the finding:
   - `"description"` - the pull request's description or what it links, not the files: a linked issue that is
     missing (for example a CI change no linked issue asks for), a missing rationale or verification, a design
     comparison or screenshots missing from the description, a description that claims something the diff does not do.
-    Such a finding has `inline: false` and no `line`. Its `path` is `"pr.md"` when it is about the description alone,
-    or the file it concerns (the CI workflow that no issue asks for).
-  - `"code"` - everything else: a fix is a change of a file of the pull request. A finding attached to a line is about
-    that code, and a finding that points at `pr.md` is about the description, whatever subject you give; when in
-    doubt, choose `"code"`.
+    Such a finding has `inline: false` and no `line`. Its `path` is `"pr.md"`, or - only when it is about a change that
+    always needs a person: a CI workflow or action, code owners, a dependency manifest or lock file, build or
+    package-manager configuration - that file (the CI workflow that no issue asks for).
+  - `"code"` - everything else: a fix is a change of a file of the pull request. Whatever subject you give, the
+    workflow keeps a finding as `"code"` when it is attached to a line or names a file other than `pr.md` and the
+    paths just listed (a missing test for a file in `src/` is about code), and keeps one on `pr.md` as
+    `"description"`. When in doubt, choose `"code"`.
 
   The subject decides what a later incremental review may count as fixed (see "Incremental review"), and it is kept
-  from the review that first raised the finding: a later review cannot change it.
+  from the review that first raised the finding: a later review cannot change it. A finding on `pr.md` is cleared by an
+  edit of the description text itself (or of the draft state); the section the screenshots workflow writes is not part
+  of it, so pictures that workflow adds do not count as a change until the description itself changes or a new commit
+  is reviewed.
 - One finding per problem. When the same problem appears in several places, report the first one and list the other
   places in its body.
 - At most 15 inline findings and at most 3 non-blocking ones. If there are more, keep the most serious. The workflow

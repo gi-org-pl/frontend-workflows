@@ -8,7 +8,7 @@
   only linked context (issues beyond the cap, linked documents) was not.
 - validate(): a small JSON-schema validator for the subset the pre-check's
   schemas use (type, properties, required, additionalProperties, enum, items,
-  minItems, maxItems, maxLength, minimum, maximum), so that the collected
+  minItems, maxItems, minLength, maxLength, minimum, maximum), so that the collected
   scope and the reviewer's output are checked at each boundary without
   installing a package on the runner.
 
@@ -34,9 +34,17 @@ Command line, for report.sh:
 import base64
 import hashlib
 import json
+import os
 import re
 import sys
 import zlib
+
+# context/diff.py: the paths that always need a person (HUMAN_REVIEW), which
+# also bound what may be a finding about the description (finding_subject).
+_CONTEXT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "context")
+if _CONTEXT not in sys.path:
+    sys.path.append(_CONTEXT)
+import diff  # noqa: E402
 
 # Outcome ->(does frontend-pre-check / review pass, label)
 OUTCOMES = {
@@ -110,6 +118,8 @@ def errors(value, schema, path="$"):
     if isinstance(value, str):
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             found.append("{}: longer than {}".format(path, schema["maxLength"]))
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            found.append("{}: shorter than {}".format(path, schema["minLength"]))
     if _is_type(value, "number"):
         if "minimum" in schema and value < schema["minimum"]:
             found.append("{}: below {}".format(path, schema["minimum"]))
@@ -382,13 +392,19 @@ DESCRIPTION_PATHS = ("pr.md", ".pre-check-context/pr.md")
 def finding_subject(finding):
     """The subject of a finding as it is first raised. "description" only
     when the finding points at the description (DESCRIPTION_PATHS), or when
-    the reviewer gives that subject for a finding that is not attached to a
-    line: a finding the reviewer can attach to a line of the diff is about
-    that code. Anything else - no subject, an unknown one - is "code", which
-    only a change of its file can fix."""
-    if finding.get("path") in DESCRIPTION_PATHS:
+    the reviewer gives that subject for a finding about a path that always
+    needs a person (context/diff.py HUMAN_REVIEW: CI workflows and actions,
+    code owners, dependency manifests and lock files, build and package
+    manager configuration - the changes a linked issue has to ask for) that
+    is not attached to a line. A finding about any other file - a missing
+    test, a bug in application code - is about that code, and so is one the
+    reviewer attaches to a line of the diff. Anything else - no subject, an
+    unknown one - is "code", which only a change of its file can fix."""
+    path = finding.get("path") or ""
+    if path in DESCRIPTION_PATHS:
         return "description"
-    if finding.get("subject") == "description" and not finding.get("line") and not finding.get("inline"):
+    if (finding.get("subject") == "description" and diff.protected(path) and not finding.get("line")
+            and not finding.get("inline")):
         return "description"
     return "code"
 

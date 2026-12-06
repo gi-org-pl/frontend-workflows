@@ -15,9 +15,11 @@ full.
   re-run cleared it. Every finding now has a `subject`, `code` or `description` (a new required field of the
   reviewer's output): a description finding counts as fixed when the description changed, or when the file it names
   changed; a code finding still only when its file changed. The subject is decided when the finding is first raised -
-  a finding attached to a line is always `code`, one that points at `pr.md` always `description` - stored in the
-  record of findings, and never changed by a later review, so a reviewer fooled by text in a later push cannot turn a
-  code finding into one a description edit drops. The reviewer is told to check every earlier description finding
+  one that points at `pr.md` is always `description`; one the reviewer calls `description` stays so only when it names
+  a path that always needs a person (CI, code owners, dependencies, build configuration) and is not attached to a
+  line; everything else is `code` - stored in the record of findings, and never changed by a later review, so a
+  reviewer fooled by text in a later push cannot turn a code finding into one a description edit drops. Every finding
+  now names a path (`minLength: 1`). The reviewer is told to check every earlier description finding
   again whenever the description changed, also when the increment is empty. Details:
   [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review), "What a finding is about".
 

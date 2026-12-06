@@ -319,27 +319,43 @@ class SubjectTest(unittest.TestCase):
         cases = [
             # (finding, subject kept)
             (finding("blocking", subject="description", path=workflow), "description"),
-            (finding(subject="description", path=""), "description"),
+            # Paths a linked issue has to ask for (context/diff.py HUMAN_REVIEW).
+            (finding(subject="description", path="package.json"), "description"),
+            (finding(subject="description", path="apps/web/vite.config.ts"), "description"),
             (finding(subject="code", path="pr.md"), "description"),           # it points at the description
             (finding(subject="code", path=".pre-check-context/pr.md"), "description"),
             (finding(subject="code", path=workflow), "code"),
-            (finding(subject="code", path=""), "code"),                       # no path no longer means the description
+            # Any other file: about that code, whatever the reviewer says -
+            # "missing tests" for a source file is fixed by adding them.
+            (finding("blocking", subject="description", path="src/a.ts", title="Missing tests"), "code"),
+            (finding(subject="description", path="src/routes/home.tsx"), "code"),
+            (finding(subject="description", path="README.md"), "code"),
             # Attached to a line of the diff: about that code, whatever it says.
-            (finding(subject="description", line=3), "code"),
-            (finding(subject="description", line=3, inline=True), "code"),
-            (finding(subject="description", inline=True), "code"),
+            (finding(subject="description", path=workflow, line=3), "code"),
+            (finding(subject="description", path=workflow, line=3, inline=True), "code"),
+            (finding(subject="description", path=workflow, inline=True), "code"),
         ]
         for f, subject in cases:
             [evaluated] = outcome(result([f]))["findings"]
             self.assertEqual(evaluated["subject"], subject, f)
             [entry] = contracts.record_items([evaluated])
             self.assertEqual(entry["subject"], subject, f)
-        # No subject or another one (the schema refuses both): code.
+        # No subject, another one or no path (the schema refuses all three): code.
         self.assertEqual(contracts.finding_subject({"path": workflow}), "code")
         self.assertEqual(contracts.finding_subject({"path": workflow, "subject": "other"}), "code")
+        self.assertEqual(contracts.finding_subject({"path": "", "subject": "description"}), "code")
         # A new finding of an incremental review is decided the same way.
-        [new] = self.evaluate(result([finding(subject="description", line=3, title="new")]), [])["findings"]
+        [new] = self.evaluate(result([finding(subject="description", title="Missing tests")]), [])["findings"]
         self.assertEqual(new["subject"], "code")
+        [new] = self.evaluate(result([finding(subject="description", path=workflow, title="new")]), [])["findings"]
+        self.assertEqual(new["subject"], "description")
+
+    def test_every_finding_names_a_path(self):
+        # A code finding without a path could never be fixed by a change of
+        # its file: the schema refuses it, and the run is invalid.
+        self.assertEqual(outcome(result([finding(path="")]))["outcome"], "invalid")
+        self.assertEqual(outcome(result([finding(subject="description", path="")]))["outcome"], "invalid")
+        self.assertEqual(outcome(result([finding(subject="description", path="pr.md")]))["outcome"], "advisory")
 
     def test_the_record_keeps_the_subject(self):
         evaluation = outcome(result([finding("blocking", subject="description", path="pr.md", title="Verification missing"),
@@ -416,7 +432,8 @@ class SubjectTest(unittest.TestCase):
         # A full review whose reviewer calls a finding on a line of code a
         # description finding: it is stored as code, so a later description
         # edit cannot drop it.
-        first = outcome(result([finding("blocking", subject="description", line=2, inline=True, title="XSS")]))
+        first = outcome(result([finding("blocking", subject="description", path=".github/workflows/ci.yml", line=2,
+                                        inline=True, title="Action pinned to a branch")]))
         [entry] = contracts.record_items(first["findings"])
         self.assertEqual(entry["subject"], "code")
         evaluation = self.evaluate(result(earlier_findings=[status(entry["id"], "fixed")]), [entry])
