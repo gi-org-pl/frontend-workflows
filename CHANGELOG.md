@@ -5,8 +5,8 @@ policy](docs/INDEX.md#versioning).
 
 ## Unreleased
 
-Minor: a new workflow, a pre-check that keeps reviews whose content did not change, and incremental reviews of new
-commits; callers change nothing.
+Minor: a new workflow, a pre-check that keeps reviews whose content did not change, incremental reviews of new
+commits, and affected unit tests and shards in `frontend-ci`; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -69,6 +69,23 @@ commits; callers change nothing.
     carry-over re-anchors to the carried head. Callers must not let other workflows post pull request comments as
     `github-actions[bot]` from text a pull request controls (PROCESS.md, "What a calling repository must not do").
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review).
+- **`frontend-ci.yml`: affected unit tests on pull requests, shards for the full suite.** New optional inputs; with
+  the defaults a caller runs `unit_script` as before.
+  - `unit_affected_script`: a pull request runs this script with its base commit (the first parent of the merge
+    commit GitHub checks out) appended, e.g. `vitest run --coverage --changed`, so only the tests of the changed
+    files and of the code that imports them run, with coverage of the changed files. A pull request that changes a
+    file of `unit_full_suite_paths` (Git glob patterns; by default `package.json`, the lockfiles, the Vite and
+    Vitest configuration and `tsconfig*.json`) runs the full suite instead.
+  - `unit_shards` (1-8), `unit_shard_script`, `unit_merge_script`, `unit_blob_directory`: wherever the full suite
+    runs it is split into jobs that each run one shard (`--shard=<i>/<n>` appended) into a blob report; the `unit`
+    job merges them into one coverage report.
+  - New jobs: `unit plan` chooses the mode with Git alone; `unit (affected)`, `unit (full)` or `unit <i>/<n>` run
+    the tests. The check `unit` stays: it passes when they all passed and does the merge, so a ruleset that requires
+    `unit` needs no change.
+  - The coverage comment now says which tests ran ("Affected tests only" with the base commit, or "Full suite" with
+    the shards and the reason) and comes from `frontend-ci/coverage-comment.mjs` of this repository in place of
+    kcjpop/coverage-comments, whose comments it removes. Still no code of the pull request in that job.
+  Details: [docs/ci/CI.md](docs/ci/CI.md#unit-tests-affected-tests-and-shards).
 
 ## 2.2.0 - 2026-11-05
 

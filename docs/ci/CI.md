@@ -38,18 +38,54 @@ request a warm cache from the first run.
 | --- | --- | --- |
 | `lint` | `lint_script` is set (default `lint`) | runs it |
 | `typecheck` | `typecheck_script` is set (default `typecheck`) | runs it |
-| `unit` | `unit_script` is set (default `test:coverage`) | runs it and uploads `coverage_directory` as the artifact `coverage`, also when a coverage threshold failed |
-| `coverage comment` | the `unit` job passed, on a pull request from a branch of the repository, not from Dependabot | comments `coverage_comment_file` on the pull request with [kcjpop/coverage-comments](https://github.com/kcjpop/coverage-comments), replacing its earlier comment |
+| `unit plan` | `unit_script` is set (default `test:coverage`) | chooses which unit tests run, with Git alone ([below](#unit-tests-affected-tests-and-shards)) |
+| `unit (affected)`, `unit (full)`, or `unit 1/4`, `unit 2/4`, ... | after `unit plan` | runs the affected tests, the full suite, or one shard of it; uploads `coverage_directory` as the artifact `coverage` (also when a coverage threshold failed), or a shard's blob report as `unit-blob-<i>` |
+| `unit` | after them | passes when every job before it passed; with shards, merges the blob reports with `unit_merge_script` and uploads the coverage as `coverage` |
+| `coverage comment` | the `unit` job passed, on a pull request from a branch of the repository, not from Dependabot | comments the totals of `coverage_comment_file` and which unit tests ran on the pull request, replacing its earlier comment |
 | `build` | `build_script` is set (default `build`) | runs it and, when `build_artifact_path` is set, uploads that as the artifact `frontend-build` |
 | `storybook` | `storybook_script` is set (default empty) | runs it and uploads `storybook_artifact_path` as the artifact `storybook-static` |
 
 The checks are named after the caller's job and these jobs: with a caller job `frontend-ci`, they are
 `frontend-ci / lint`, `frontend-ci / unit` and so on. A ruleset that requires checks names these.
 
-The coverage comment runs in a job of its own, with `pull-requests: write`, no checkout and no code of the pull
-request: it reads only the coverage file the `unit` job uploaded. The jobs that run the pull request's code have
+The coverage comment runs in a job of its own, with `pull-requests: write` and no code of the pull request: it reads
+only the coverage file a unit job uploaded and the outputs of `unit plan`, and runs `frontend-ci/coverage-comment.mjs`
+from this repository. It removes the earlier coverage comments of the workflow token (also those that
+kcjpop/coverage-comments posted before) and posts a new one. The jobs that run the pull request's code have
 `contents: read` and nothing else. Pull requests from forks and from Dependabot get a read-only token from GitHub,
 so the comment job is skipped for them instead of failing.
+
+### Unit tests: affected tests and shards
+
+The full suite of a large repository can take longer than a job may run. Two inputs shorten it, each on its own:
+
+- **Affected tests on pull requests** (`unit_affected_script`). A pull request runs only the tests of the files it
+  changes and of the code that imports them. GitHub checks out a pull request as the merge commit into its base
+  branch; `unit plan` takes the first parent, the base branch, as the base commit, and `unit_affected_script` gets it
+  as its last argument. With Vitest the script ends in `--changed`: `vitest run --coverage --changed <base>` runs the
+  test files whose module graph contains a changed file, measures the coverage of the changed files only
+  (`coverage.changed` follows `--changed`), and passes when no test is related. A change Vitest cannot follow
+  through the module graph - the configuration, the setup files, the lockfile, compiled message catalogues, a Vite
+  plugin - is listed in `unit_full_suite_paths`: a pull request that changes a matching file runs the full suite. The
+  patterns are [Git glob pathspecs](https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-glob)
+  relative to `working_directory`: `*` stays within a directory, `**/` matches any number of them. Without
+  `unit_affected_script`, pull requests run the full suite as before.
+- **Shards for the full suite** (`unit_shards`). Wherever the full suite runs - pushes, schedules, runs by hand, and
+  pull requests that change the shared setup - it is split into `unit_shards` jobs. Each runs `unit_shard_script`
+  with `--shard=<i>/<n>` appended and uploads the blob report it writes to `unit_blob_directory`; the `unit` job
+  then downloads them all and runs `unit_merge_script`, which writes the coverage of the whole suite to
+  `coverage_directory`. With Vitest: `vitest run --coverage --coverage.reporter=text-summary --reporter=default
+  --reporter=blob` for a shard (a shard writes no full coverage report of its own) and `vitest run --merge-reports
+  --coverage` for the merge.
+
+The coverage comment starts with the mode that ran: "Affected tests only" with the base commit, or "Full suite"
+(with the number of shards) and why. `unit plan` writes the same into the run summary, and its log lists the setup
+files that made a pull request run the full suite.
+
+Coverage thresholds of the Vitest configuration apply to what a run measures. On the affected path that is the
+changed files, so a global threshold holds the changed files of each pull request to it. In a shard a threshold
+would see only part of the suite: a repository with thresholds turns them off in `unit_shard_script` and lets the
+merge check them.
 
 ### Inputs of frontend-ci
 
@@ -62,8 +98,14 @@ so the comment job is skipped for them instead of failing.
 | `env_vars` | empty | newline-separated `NAME=value` lines set in every job; plain text, never a secret (see below) |
 | `lint_script` | `lint` | the lint script; empty skips `lint` |
 | `typecheck_script` | `typecheck` | the typecheck script; empty skips `typecheck` |
-| `unit_script` | `test:coverage` | the unit test script, writing coverage; empty skips `unit` |
-| `coverage_directory` | `coverage` | where `unit_script` writes coverage, relative to `working_directory` |
+| `unit_script` | `test:coverage` | the script of the full unit suite, writing coverage; empty skips the unit jobs |
+| `unit_affected_script` | empty | pull requests only: the script of the affected tests, writing coverage, with the base commit appended; empty: pull requests run the full suite |
+| `unit_full_suite_paths` | `**/package.json`, the lockfiles, `**/vitest.config.*`, `**/vite.config.*`, `**/vitest.workspace.*`, `**/tsconfig*.json` | newline- or space-separated Git glob patterns, relative to `working_directory`; a pull request that changes a matching file runs the full suite |
+| `unit_shards` | `1` | jobs the full suite is split into (1-8); over 1 needs the two scripts below |
+| `unit_shard_script` | empty | the script of one shard, writing a blob report to `unit_blob_directory`; `--shard=<i>/<n>` is appended |
+| `unit_merge_script` | empty | the script that merges the blob reports and writes the coverage to `coverage_directory` |
+| `unit_blob_directory` | `.vitest-reports` | where the shards write their blob reports and the merge reads them |
+| `coverage_directory` | `coverage` | where the unit scripts write coverage, relative to `working_directory` |
 | `coverage_comment_file` | `clover.xml` | `clover.xml` or `lcov.info` in `coverage_directory`; empty: no comment |
 | `build_script` | `build` | the build script; empty skips `build` |
 | `build_artifact_path` | empty | build output to upload, relative to `working_directory`; empty: no upload |
@@ -202,9 +244,9 @@ jobs:
 
 ### mypolitics-app
 
-No `typecheck` script yet. The e2e suite runs once a day on `main` and by hand, not on pull requests; its caller keeps
-its own jobs that decide whether to run and that report a failure, and calls `frontend-e2e` for the suite. The
-Playwright configuration builds and serves the app.
+Pull requests run the affected unit tests; the full suite runs on `main` in four shards. The e2e suite runs once a
+day on `main` and by hand, not on pull requests; its caller keeps its own jobs that decide whether to run and that
+report a failure, and calls `frontend-e2e` for the suite. The Playwright configuration builds and serves the app.
 
 ```yaml
 jobs:
@@ -215,7 +257,16 @@ jobs:
     uses: gi-org-pl/frontend-workflows/.github/workflows/frontend-ci.yml@<full commit SHA> # vX.Y.Z
     with:
       install_args: --network-concurrency 1
-      typecheck_script: ""
+      unit_affected_script: test:affected
+      unit_full_suite_paths: |
+        **/package.json
+        yarn.lock
+        vitest.config.ts
+        setupTests.ts
+        src/locales/**
+      unit_shards: 4
+      unit_shard_script: test:shard
+      unit_merge_script: test:merge
 ```
 
 ```yaml
@@ -252,5 +303,7 @@ jobs:
 
 `frontend-ci/tests/test_ci.sh` runs `ci.sh` against fake package managers: the command each input leads to, and the
 inputs it refuses (shell syntax, paths outside the repository, reserved environment names, out-of-range shards and
-time limits). The `ci` workflow runs it with actionlint and shellcheck. The workflows themselves are verified by the
-callers' pull requests that adopt a new version.
+time limits), and the unit plan of pull requests built as Git repositories with a merge commit.
+`frontend-ci/tests/test_coverage_comment.mjs` checks the totals the coverage comment reads and the text it writes.
+The `ci` workflow runs them with actionlint and shellcheck. The workflows themselves are verified by the callers' pull
+requests that adopt a new version.

@@ -97,6 +97,89 @@ check "plan refuses zero shards" 1 "" env SHARDS=0 "$CI_SH" plan
 check "plan refuses a timeout over 40" 1 "" env SHARDS=1 TIMEOUT=41 "$CI_SH" plan
 check "plan refuses a timeout of 0" 1 "" env SHARDS=1 TIMEOUT=0 "$CI_SH" plan
 
+# unit-plan: a pull request checked out as GitHub does, a merge commit whose
+# first parent is the base branch.
+git_quiet() { git -c user.name=t -c user.email=t@example.test -c init.defaultBranch=main "$@" > /dev/null 2>&1; }
+make_pull_request() {
+  local repo="$1" changed="$2"
+  mkdir -p "$repo/app/src" "$repo/app/src/locales/en"
+  git_quiet -C "$repo" init
+  echo '{}' > "$repo/app/package.json"
+  echo 'export const a = 1' > "$repo/app/src/a.ts"
+  echo 'msgid ""' > "$repo/app/src/locales/en/messages.po"
+  git_quiet -C "$repo" add -A
+  git_quiet -C "$repo" commit -m base
+  git_quiet -C "$repo" checkout -b feature
+  echo changed >> "$repo/app/$changed"
+  git_quiet -C "$repo" commit -am feature
+  git_quiet -C "$repo" checkout main
+  echo 'export const b = 2' > "$repo/app/src/b.ts"
+  git_quiet -C "$repo" add -A
+  git_quiet -C "$repo" commit -m main
+  git_quiet -C "$repo" merge --no-ff -m merge feature
+}
+make_pull_request "$T/pr-component" src/a.ts
+make_pull_request "$T/pr-setup" src/locales/en/messages.po
+BASE_COMPONENT=$(git -C "$T/pr-component" rev-parse 'HEAD^1')
+BASE_SETUP=$(git -C "$T/pr-setup" rev-parse 'HEAD^1')
+PATHS=$'**/package.json\nsrc/locales/**  vitest.config.*'
+
+check "unit-plan, a pull request changing a component" 0 \
+  $'mode=affected\nreason=changes\nbase='"$BASE_COMPONENT"$'\ncount=1\nshards=[1]' \
+  env -C "$T/pr-component/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected SHARDS=4 SHARD_SCRIPT=test:shard MERGE_SCRIPT=test:merge \
+  FULL_SUITE_PATHS="$PATHS" "$CI_SH" unit-plan
+check "unit-plan, a pull request changing the shared setup" 0 \
+  $'mode=shards\nreason=setup\nbase='"$BASE_SETUP"$'\ncount=4\nshards=[1,2,3,4]' \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected SHARDS=4 SHARD_SCRIPT=test:shard MERGE_SCRIPT=test:merge \
+  FULL_SUITE_PATHS="$PATHS" "$CI_SH" unit-plan
+check "unit-plan, the setup change without shards" 0 \
+  $'mode=full\nreason=setup\nbase='"$BASE_SETUP"$'\ncount=1\nshards=[1]' \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected FULL_SUITE_PATHS="$PATHS" \
+  "$CI_SH" unit-plan
+check "unit-plan, a pattern outside the change" 0 \
+  $'mode=affected\nreason=changes\nbase='"$BASE_SETUP"$'\ncount=1\nshards=[1]' \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected FULL_SUITE_PATHS='src/locales/*.po' \
+  "$CI_SH" unit-plan
+check "unit-plan, a push runs the full suite in shards" 0 \
+  $'mode=shards\nreason=event\nbase=\ncount=3\nshards=[1,2,3]' \
+  env -C "$T/pr-component/app" EVENT_NAME=push AFFECTED_SCRIPT=test:affected SHARDS=3 SHARD_SCRIPT=test:shard MERGE_SCRIPT=test:merge \
+  "$CI_SH" unit-plan
+check "unit-plan, the defaults run the full suite" 0 \
+  $'mode=full\nreason=no-affected-script\nbase=\ncount=1\nshards=[1]' \
+  env -C "$T/pr-component/app" EVENT_NAME=pull_request "$CI_SH" unit-plan
+git_quiet -C "$T/pr-component" checkout --detach 'HEAD^2'
+check "unit-plan, a checkout that is not a merge commit" 0 \
+  $'mode=full\nreason=no-merge-commit\nbase=\ncount=1\nshards=[1]' \
+  env -C "$T/pr-component/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected "$CI_SH" unit-plan
+check "unit-plan refuses shards without a shard script" 1 "" \
+  env -C "$T/pr-setup/app" EVENT_NAME=push SHARDS=2 MERGE_SCRIPT=test:merge "$CI_SH" unit-plan
+check "unit-plan refuses shards without a merge script" 1 "" \
+  env -C "$T/pr-setup/app" EVENT_NAME=push SHARDS=2 SHARD_SCRIPT=test:shard "$CI_SH" unit-plan
+check "unit-plan refuses nine shards" 1 "" env -C "$T/pr-setup/app" EVENT_NAME=push SHARDS=9 "$CI_SH" unit-plan
+check "unit-plan refuses a magic pathspec" 1 "" \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected FULL_SUITE_PATHS=':(top)x' \
+  "$CI_SH" unit-plan
+check "unit-plan refuses an absolute path" 1 "" \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected FULL_SUITE_PATHS='/etc/*' \
+  "$CI_SH" unit-plan
+check "unit-plan refuses a path outside the working directory" 1 "" \
+  env -C "$T/pr-setup/app" EVENT_NAME=pull_request AFFECTED_SCRIPT=test:affected FULL_SUITE_PATHS='../*.json' \
+  "$CI_SH" unit-plan
+
+# unit: the script of the mode
+SHA=0123456789abcdef0123456789abcdef01234567
+check "unit, affected appends the base commit" 0 "yarn run test:affected $SHA" \
+  env PACKAGE_MANAGER=yarn MODE=affected BASE=$SHA AFFECTED_SCRIPT=test:affected "$CI_SH" unit
+check "unit, full runs the unit script" 0 "npm run test:coverage" \
+  env PACKAGE_MANAGER=npm MODE=full UNIT_SCRIPT=test:coverage "$CI_SH" unit
+check "unit, a shard" 0 "pnpm run test:shard --silent --shard=2/4" \
+  env PACKAGE_MANAGER=pnpm MODE=shards SHARD=2 COUNT=4 SHARD_SCRIPT="test:shard --silent" "$CI_SH" unit
+check "unit refuses a base that is not a commit id" 1 "" \
+  env PACKAGE_MANAGER=yarn MODE=affected BASE='HEAD;id' AFFECTED_SCRIPT=test:affected "$CI_SH" unit
+check "unit refuses a shard over the count" 1 "" \
+  env PACKAGE_MANAGER=yarn MODE=shards SHARD=5 COUNT=4 SHARD_SCRIPT=test:shard "$CI_SH" unit
+check "unit refuses an unknown mode" 1 "" env PACKAGE_MANAGER=yarn MODE=all UNIT_SCRIPT=test "$CI_SH" unit
+
 # Playwright
 check "playwright version" 0 "version=1.64.1" env PACKAGE_MANAGER=yarn FAKE_PLAYWRIGHT=1.64.1 "$CI_SH" playwright
 check "playwright not installed" 1 "" env PACKAGE_MANAGER=npm "$CI_SH" playwright
