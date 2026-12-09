@@ -152,6 +152,7 @@ check "e2e refuses a target that is an option" 1 "" \
   env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS="e2e/home/ --grep=x" "$CI_SH" e2e
 check "e2e refuses a target outside the working directory" 1 "" \
   env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS="e2e/../x" "$CI_SH" e2e
+# shellcheck disable=SC2016 # the $(...) must reach ci.sh unexpanded
 check "e2e refuses a target with shell syntax" 1 "" \
   env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS='e2e/$(id)' "$CI_SH" e2e
 check "e2e refuses an unknown mode" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=some "$CI_SH" e2e
