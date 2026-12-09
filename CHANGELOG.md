@@ -6,8 +6,8 @@ policy](docs/INDEX.md#versioning).
 ## Unreleased
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, incremental reviews of new
-commits, affected unit tests and shards in `frontend-ci`, and e2e jobs per project and shard in `frontend-e2e`;
-callers change nothing.
+commits, affected unit tests and shards in `frontend-ci`, and e2e jobs per project and shard and the specs of the
+changed areas in `frontend-e2e`; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -87,6 +87,17 @@ callers change nothing.
     the shards and the reason) and comes from `frontend-ci/coverage-comment.mjs` of this repository in place of
     kcjpop/coverage-comments, whose comments it removes. Still no code of the pull request in that job.
   Details: [docs/ci/CI.md](docs/ci/CI.md#unit-tests-affected-tests-and-shards).
+- **`frontend-e2e.yml`: only the specs of the areas a pull request touches.** New optional input `e2e_affected_map`;
+  without it a caller runs the full suite as before.
+  - The `plan` job reads the files a pull request (against its base) or a run by hand on a branch (since the merge
+    base with the default branch) changes and matches them against a JSON map of the caller: the first matching rule
+    sends a file to spec folders or files, to the full suite or to nothing. A push, a schedule, a run on the default
+    branch, a file the map does not know and a shared file run the full suite; only files no spec sees skip the test
+    jobs, and `e2e` then passes.
+  - The selected paths reach Playwright as arguments, with `--pass-with-no-tests` so that a shard with none of them
+    passes; projects and shards apply to them as before.
+  - `frontend-ci/e2e-select.mjs` makes the choice; nothing of the pull request runs in the `plan` job.
+  Details: [docs/ci/CI.md](docs/ci/CI.md#e2e-tests-only-the-specs-of-the-areas-a-pull-request-touches).
 - **`frontend-e2e.yml`: the suite in jobs per project and shard, one `e2e` check.** New optional inputs; with the
   defaults a caller runs `e2e_script` in one job as before.
   - `projects`: each Playwright project named there runs in jobs of its own with `--project=<name>`;

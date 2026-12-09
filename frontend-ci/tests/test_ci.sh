@@ -141,6 +141,29 @@ check "e2e, a project in shards" 0 "npm run e2e -- --project=webkit --shard=2/3 
 check "e2e refuses a shard over the count" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e SHARD=4/3 "$CI_SH" e2e
 check "e2e refuses a project with shell syntax" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e PROJECT='x;id' "$CI_SH" e2e
 
+check "e2e, selected specs: no empty shard fails, the paths follow" 0 \
+  "yarn run e2e --project=chromium --shard=1/2 --reporter=list,blob --pass-with-no-tests e2e/home/ e2e/account/sign-in-page.spec.ts" \
+  env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e PROJECT=chromium SHARD=1/2 MULTI=true MODE=affected \
+  TARGETS="e2e/home/ e2e/account/sign-in-page.spec.ts" "$CI_SH" e2e
+check "e2e, the mode full ignores the targets" 0 "yarn run e2e" \
+  env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=full TARGETS="e2e/home/" "$CI_SH" e2e
+check "e2e refuses the mode affected without targets" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected "$CI_SH" e2e
+check "e2e refuses a target that is an option" 1 "" \
+  env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS="e2e/home/ --grep=x" "$CI_SH" e2e
+check "e2e refuses a target outside the working directory" 1 "" \
+  env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS="e2e/../x" "$CI_SH" e2e
+check "e2e refuses a target with shell syntax" 1 "" \
+  env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=affected TARGETS='e2e/$(id)' "$CI_SH" e2e
+check "e2e refuses an unknown mode" 1 "" env PACKAGE_MANAGER=yarn E2E_SCRIPT=e2e MODE=some "$CI_SH" e2e
+
+# e2e-select: the inputs it checks before the selector runs (the choice itself
+# is tested in test_e2e_select.mjs)
+check "e2e-select refuses a map outside the working directory" 1 "" \
+  env AFFECTED_MAP=../map.json DEFAULT_BRANCH=main "$CI_SH" e2e-select
+check "e2e-select refuses an absolute map" 1 "" env AFFECTED_MAP=/etc/map.json DEFAULT_BRANCH=main "$CI_SH" e2e-select
+check "e2e-select refuses a default branch with shell syntax" 1 "" \
+  env AFFECTED_MAP=e2e/map.json DEFAULT_BRANCH='main;id' "$CI_SH" e2e-select
+
 # merge-reports: nothing to merge passes; the exit code of a merge with
 # failed tests does not count, a merge that writes no report does
 mkdir -p "$T/blobs"
