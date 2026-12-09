@@ -141,7 +141,9 @@ The browsers are cached by the installed Playwright version (of `@playwright/tes
 `playwright-core`), `browsers` and `only_shell`. On a cache hit only their system dependencies are installed
 (`playwright install-deps`); on a miss, the browsers with them (`playwright install --with-deps`). Playwright runs
 where the project's packages resolve: `yarn node` and `yarn run playwright` with Yarn 2 and later (Plug'n'Play has
-no `node_modules`), `pnpm exec` with pnpm, `npx --no` otherwise.
+no `node_modules`), `pnpm exec` with pnpm, `npx --no` otherwise. An install that does not finish within 3 minutes
+(the apt mirror of the runner is sometimes slow) is stopped and tried again, three attempts at most; apt resumes
+the partial downloads.
 
 The app under test is served either by the Playwright configuration (`webServer`, the usual way) or by
 `start_script`, which runs in the background until the address in `start_url` answers (two minutes at most).

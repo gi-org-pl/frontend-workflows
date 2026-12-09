@@ -17,6 +17,8 @@ if [ "$(basename "$0")" = yarn ] && [ "${1:-}" = node ]; then
   exit 1
 fi
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_HANG_ALWAYS:-}" ]; then sleep 30; fi
+if [ -n "${FAKE_HANG_ONCE:-}" ] && [ -f "$FAKE_HANG_ONCE" ]; then rm "$FAKE_HANG_ONCE"; sleep 30; fi
 # merge-reports writes the report and exits with 1 when a merged test failed.
 if [ -n "${FAKE_MERGED_REPORT:-}" ]; then mkdir -p playwright-report && touch playwright-report/index.html && exit 1; fi
 EOF
@@ -276,6 +278,10 @@ check "browsers, Yarn Berry" 0 "yarn run playwright install --with-deps --only-s
   env PACKAGE_MANAGER=yarn FAKE_YARN_VERSION=4.5.0 BROWSERS=chromium ONLY_SHELL=true "$CI_SH" browsers
 check "browsers, pnpm" 0 "pnpm exec playwright install-deps" \
   env PACKAGE_MANAGER=pnpm CACHE_HIT=true "$CI_SH" browsers
+touch "$T/hang"
+check "browsers retry an attempt that runs out of time" 0 "npx --no -- playwright install-deps webkit
+npx --no -- playwright install-deps webkit"   env PACKAGE_MANAGER=npm BROWSERS=webkit CACHE_HIT=true FAKE_HANG_ONCE="$T/hang" BROWSERS_ATTEMPT_SECONDS=1 "$CI_SH" browsers
+check "browsers fail when every attempt runs out of time" 124 ""   env PACKAGE_MANAGER=npm BROWSERS=webkit CACHE_HIT=true FAKE_HANG_ALWAYS=1 BROWSERS_ATTEMPT_SECONDS=1 "$CI_SH" browsers
 check "browsers refuse shell syntax" 1 "" env PACKAGE_MANAGER=yarn BROWSERS='chromium;id' "$CI_SH" browsers
 
 # serve: refuses a bad address before starting anything

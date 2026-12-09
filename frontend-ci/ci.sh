@@ -139,12 +139,17 @@ yarn_berry() {
 pm_node() {
   if [ "$(package_manager)" = yarn ] && yarn_berry; then yarn node "$@"; else node "$@"; fi
 }
-pm_exec() {
+# Sets the global array EXEC to the command that runs a binary of the project.
+pm_exec_command() {
   case "$(package_manager)" in
-    yarn) if yarn_berry; then yarn run "$@"; else npx --no -- "$@"; fi ;;
-    pnpm) pnpm exec "$@" ;;
-    npm) npx --no -- "$@" ;;
+    yarn) if yarn_berry; then EXEC=(yarn run); else EXEC=(npx --no --); fi ;;
+    pnpm) EXEC=(pnpm exec) ;;
+    npm) EXEC=(npx --no --) ;;
   esac
+}
+pm_exec() {
+  pm_exec_command
+  "${EXEC[@]}" "$@"
 }
 
 cmd_install() {
@@ -416,15 +421,34 @@ cmd_playwright() {
   echo "version=$version"
 }
 
+# The system dependencies come from the apt mirror of the runner, which now and
+# then serves 140 MB at a few hundred kB/s: the step then spends its whole time
+# limit downloading. Each attempt gets BROWSERS_ATTEMPT_SECONDS (default 180,
+# above the slowest normal install); apt resumes the partial downloads, so a
+# new attempt usually finishes at once.
+run_browsers_attempts() {
+  local limit="${BROWSERS_ATTEMPT_SECONDS:-180}" attempt status=0
+  [[ "$limit" =~ ^[0-9]+$ ]] || die "BROWSERS_ATTEMPT_SECONDS must be a number"
+  pm_exec_command
+  for attempt in 1 2 3; do
+    timeout --kill-after=10 "$limit" "${EXEC[@]}" "$@" && return 0
+    status=$?
+    [ "$status" -eq 124 ] || [ "$status" -eq 137 ] || return "$status"
+    echo "::warning title=frontend-ci::the browser install did not finish within ${limit}s (attempt $attempt of 3)" >&2
+    sudo -n dpkg --configure -a > /dev/null 2>&1 || true
+  done
+  return "$status"
+}
+
 cmd_browsers() {
   split_words "${BROWSERS:-}"
   local browsers=("${WORDS[@]}") flags=()
   if [ "${CACHE_HIT:-false}" = "true" ]; then
-    pm_exec playwright install-deps "${browsers[@]}"
+    run_browsers_attempts playwright install-deps "${browsers[@]}"
     return
   fi
   [ "${ONLY_SHELL:-false}" = "true" ] && flags+=(--only-shell)
-  pm_exec playwright install --with-deps "${flags[@]}" "${browsers[@]}"
+  run_browsers_attempts playwright install --with-deps "${flags[@]}" "${browsers[@]}"
 }
 
 cmd_serve() {
