@@ -9,8 +9,11 @@ name: frontend-e2e
 # from the commit of this workflow file (job.workflow_sha), like in
 # frontend-ci.yml:
 #   plan      - checks the inputs and lists the test jobs: one per project of
-#               `projects` (or one for all projects) and shard; no checkout
-#               of the caller, no token
+#               `projects` (or one for all projects) and shard; with
+#               e2e_affected_map also chooses the specs of the pull request
+#               (the full suite, only the specs the changes touch, or none).
+#               Only Git and the map, a JSON file, are read: no setup, none
+#               of the caller's code runs, no token
 #   build     - only with more than one test job and build_output_path:
 #               builds the app once and hands it to the test jobs as an
 #               artifact
@@ -73,6 +76,10 @@ on:
         description: "package.json script that runs Playwright, with its arguments, e.g. e2e --project=chromium"
         type: string
         default: "e2e"
+      e2e_affected_map:
+        description: "JSON file of the caller (relative to working_directory) that maps changed files to the spec folders they need; a pull request, or a run by hand on a branch, then runs only those specs; empty: always the full suite"
+        type: string
+        default: ""
       browsers:
         description: "Space-separated browsers to install (chromium firefox webkit); empty: Playwright's default set"
         type: string
@@ -116,7 +123,19 @@ jobs:
       multi: ${{ steps.plan.outputs.multi }}
       shared_build: ${{ steps.plan.outputs.shared_build }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      mode: ${{ steps.select.outputs.mode }}
+      targets: ${{ steps.select.outputs.targets }}
     steps:
+      # The merge commit of a pull request and its two parents (the first is
+      # the base branch), or, for a run by hand, the whole history to find
+      # the merge base with the default branch. Only needed for the map.
+      - name: Check out the repository
+        if: inputs.e2e_affected_map != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && 0 || 2 }}
+
       - name: Check out the frontend-ci tools at the commit of this workflow
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,12 +160,29 @@ jobs:
           cat "$RUNNER_TEMP/plan" >> "$GITHUB_OUTPUT"
           { echo "### e2e"; echo; sed 's/^/- /' "$RUNNER_TEMP/plan"; } >> "$GITHUB_STEP_SUMMARY"
 
+      # Which specs run: the whole suite on a push, a schedule, a run on the
+      # default branch and when a changed file is shared or unknown to the map;
+      # otherwise the specs of the areas the changes touch, or none.
+      - name: Choose the specs
+        id: select
+        # The caller is checked out only for a map.
+        working-directory: ${{ inputs.e2e_affected_map != '' && inputs.working_directory || '.' }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          AFFECTED_MAP: ${{ inputs.e2e_affected_map }}
+        run: |
+          "$GITHUB_WORKSPACE/.frontend-ci-tools/frontend-ci/ci.sh" e2e-select > "$RUNNER_TEMP/select"
+          cat "$RUNNER_TEMP/select" >> "$GITHUB_OUTPUT"
+          { echo "### e2e specs"; echo; sed 's/^/- /' "$RUNNER_TEMP/select"; } >> "$GITHUB_STEP_SUMMARY"
+
   # With more than one test job and build_output_path, the app is built here
   # once instead of in each of them.
   build:
     name: e2e build
     needs: plan
-    if: needs.plan.outputs.shared_build == 'true'
+    if: needs.plan.outputs.shared_build == 'true' && needs.plan.outputs.mode != 'none'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -196,9 +232,11 @@ jobs:
   e2e-tests:
     name: ${{ matrix.name != '' && format('e2e {0}', matrix.name) || 'e2e (all)' }}
     needs: [plan, build]
-    # The build job is skipped unless the build is shared.
+    # The build job is skipped unless the build is shared. With no spec
+    # selected nothing runs here.
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
+        needs.plan.outputs.mode != 'none' &&
         (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -288,6 +326,8 @@ jobs:
           PROJECT: ${{ matrix.project }}
           SHARD: ${{ matrix.shard }}
           MULTI: ${{ needs.plan.outputs.multi }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
           # Read by the blob reporter, which ci.sh adds only with several jobs.
           PLAYWRIGHT_BLOB_OUTPUT_DIR: ${{ runner.temp }}/e2e-blob
           PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ matrix.key }}.zip
@@ -338,9 +378,13 @@ jobs:
           PLAN: ${{ needs.plan.result }}
           BUILD: ${{ needs.build.result }}
           TESTS: ${{ needs.e2e-tests.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
         run: |
-          echo "plan: $PLAN, build: $BUILD, tests: $TESTS"
-          [ "$PLAN" = success ] && { [ "$BUILD" = success ] || [ "$BUILD" = skipped ]; } && [ "$TESTS" = success ]
+          echo "plan: $PLAN, build: $BUILD, tests: $TESTS, specs: $MODE"
+          [ "$PLAN" = success ] || exit 1
+          # No spec selected: the test jobs are skipped on purpose and the check passes.
+          [ "$MODE" = none ] && [ "$BUILD" = skipped ] && [ "$TESTS" = skipped ] && exit 0
+          { [ "$BUILD" = success ] || [ "$BUILD" = skipped ]; } && [ "$TESTS" = success ]
 
       - name: Check out the repository
         if: ${{ !cancelled() && env.MERGE == 'true' }}

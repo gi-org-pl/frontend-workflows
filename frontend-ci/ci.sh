@@ -20,9 +20,16 @@
 #                          BUILD_SCRIPT BUILD_OUTPUT_PATH; prints count=,
 #                          multi=, shared_build= and matrix={"include":[...]}
 #                          (one entry per test job) for $GITHUB_OUTPUT
-#   ci.sh e2e              PACKAGE_MANAGER E2E_SCRIPT PROJECT SHARD (i/n) MULTI;
-#                          runs the e2e script of one test job: --project=,
-#                          --shard= and, with MULTI, --reporter=list,blob
+#   ci.sh e2e-select       EVENT_NAME REF_NAME DEFAULT_BRANCH AFFECTED_MAP; run in
+#                          the working directory of a checkout with its
+#                          history. Chooses which specs run (e2e-select.mjs)
+#                          and prints mode= (full, affected or none), reason=
+#                          and targets= for $GITHUB_OUTPUT
+#   ci.sh e2e              PACKAGE_MANAGER E2E_SCRIPT PROJECT SHARD (i/n) MULTI
+#                          MODE TARGETS; runs the e2e script of one test job:
+#                          --project=, --shard=, with MULTI --reporter=list,blob
+#                          and, with MODE=affected, --pass-with-no-tests and the
+#                          spec paths of TARGETS
 #   ci.sh merge-reports <dir>
 #                          PACKAGE_MANAGER; merges the blob reports in <dir>
 #                          into playwright-report/
@@ -60,6 +67,9 @@ WORD='^[A-Za-z0-9@%+=:,./_-]+$'
 SCRIPT_NAME='^[A-Za-z0-9][A-Za-z0-9:._-]*$'
 # A path pattern of unit_full_suite_paths: the characters of WORD without
 # ':' (a pathspec starting with it would be magic), plus the glob ones.
+# A spec path given to Playwright: a relative path that starts with a letter,
+# a digit or a dot, never an option.
+SPEC_PATH='^[A-Za-z0-9._][A-Za-z0-9@%+=,./_-]*$'
 PATH_GLOB='^[]A-Za-z0-9@%+=,._*?![/-]+$'
 
 package_manager() {
@@ -241,6 +251,18 @@ cmd_plan() {
   echo "matrix={\"include\":[$entries]}"
 }
 
+# Which specs a run needs: the checks are here, the choice is in
+# e2e-select.mjs next to this script.
+cmd_e2e_select() {
+  local map="${AFFECTED_MAP:-}" branch="${DEFAULT_BRANCH:-}"
+  if [ -n "$map" ]; then
+    [[ "$map" =~ ^[A-Za-z0-9._/-]+$ && "$map" != /* && "/$map/" != */../* ]] ||
+      die "e2e_affected_map must be a relative path inside the working directory, got '$map'"
+    [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ ]] || die "the default branch '$branch' is not allowed"
+  fi
+  node "$(dirname "${BASH_SOURCE[0]}")/e2e-select.mjs"
+}
+
 # One test job of frontend-e2e: the e2e script with the project and the shard
 # of its matrix entry. With more than one job (MULTI) each also writes a blob
 # report for the merge, next to the list output in the log.
@@ -260,6 +282,21 @@ cmd_e2e() {
     true) args+=("--reporter=list,blob") ;;
     false) ;;
     *) die "MULTI must be true or false" ;;
+  esac
+  case "${MODE:-full}" in
+    full) ;;
+    affected)
+      # A shard may get none of the selected tests.
+      args+=("--pass-with-no-tests")
+      local target targets=()
+      read -r -a targets <<< "${TARGETS:-}"
+      [ ${#targets[@]} -gt 0 ] || die "MODE affected needs TARGETS"
+      for target in "${targets[@]}"; do
+        [[ "$target" =~ $SPEC_PATH && "/$target/" != */../* ]] || die "the spec path '$target' is not allowed"
+        args+=("$target")
+      done
+      ;;
+    *) die "MODE must be full or affected, got '${MODE:-}'" ;;
   esac
   cmd_run "${E2E_SCRIPT:-}" "${args[@]}"
 }
@@ -423,11 +460,12 @@ case "$command" in
   run) cmd_run "$@" ;;
   plan) cmd_plan ;;
   e2e) cmd_e2e ;;
+  e2e-select) cmd_e2e_select ;;
   merge-reports) cmd_merge_reports "$@" ;;
   unit-plan) cmd_unit_plan ;;
   unit) cmd_unit ;;
   playwright) cmd_playwright ;;
   browsers) cmd_browsers ;;
   serve) cmd_serve "$@" ;;
-  *) die "unknown command '$command' (check, env, install, run, plan, e2e, merge-reports, unit-plan, unit, playwright, browsers, serve)" ;;
+  *) die "unknown command '$command' (check, env, install, run, plan, e2e-select, e2e, merge-reports, unit-plan, unit, playwright, browsers, serve)" ;;
 esac

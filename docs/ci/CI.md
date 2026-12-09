@@ -132,7 +132,7 @@ there: a check that needs one gets a named secret input in a new version of thes
 | `plan` | checks the inputs and lists the test jobs ([below](#e2e-tests-in-several-jobs)) |
 | `e2e build` | only with more than one test job and `build_output_path`: runs `build_script` once and uploads `build_output_path` as the artifact `e2e-build` |
 | `e2e (all)`, or `e2e 1/3`, `e2e chromium`, `e2e chromium 1/2`, ... | sets up the repository like `frontend-ci`, runs `build_script` if set (or takes the shared build), installs the Playwright browsers, starts the app with `start_script` if set and runs `e2e_script`. A single job uploads `playwright-report/` and `test-results/` as the artifact `playwright-report` when it fails; one of several uploads its blob report as `e2e-blob-<project>-<shard>` |
-| `e2e` | passes when every job before it passed; when one of several test jobs failed, merges their blob reports into one HTML report, the artifact `playwright-report` |
+| `e2e` | passes when every job before it passed (or, with no spec selected, when the test jobs were skipped on purpose); when one of several test jobs failed, merges their blob reports into one HTML report, the artifact `playwright-report` |
 
 The check to require is `e2e`, named after the caller's job: with a caller job `Test E2E`, it is `Test E2E / e2e`,
 whatever the number of test jobs.
@@ -176,6 +176,50 @@ workflow builds the app (`build_script`), `build_output_path` names the output, 
 `e2e build` job then builds it once and every test job downloads it into the same place instead of building again.
 Files keep their content but not their permissions.
 
+### e2e tests: only the specs of the areas a pull request touches
+
+A full e2e run takes minutes in every browser, so a pull request that changes one screen should not run the specs of
+all the others. With `e2e_affected_map` the `plan` job reads the files the run changes and chooses which specs run:
+
+| Run | Specs |
+| --- | --- |
+| a pull request | the changes of its merge commit against the first parent, the base branch: what merging it would change |
+| a run by hand on a branch | the changes since the merge base with the default branch |
+| a run by hand on the default branch, a push, a schedule | the full suite |
+| any run when a changed file is shared, or no rule of the map knows it | the full suite; the reason names the file in the run summary |
+| any run when every changed file is one no spec sees (documentation, unit tests) | none: the test jobs are skipped and `e2e` passes |
+
+The map is a JSON file of the caller, read from the checkout of the run and never run as code:
+
+```json
+{
+  "rules": [
+    { "match": ["**/*.test.ts", "**/*.md"], "run": [] },
+    { "match": ["e2e/*/*.spec.ts"], "run": "self" },
+    { "match": ["e2e/**", "package.json"], "run": "all" },
+    { "match": ["src/components/home/**"], "run": ["e2e/home/", "e2e/seo/"] }
+  ]
+}
+```
+
+- The first rule that matches a file decides. A file that no rule matches runs the full suite, so a new area is never
+  skipped by accident: adding it to the map is an optimisation, and forgetting it costs time, not coverage.
+- `match` lists globs relative to `working_directory`: `*` stays within a folder, `**` crosses folders (`**/` may
+  match none), `?` is one character; every other character is literal, so `$`, `[` and `.` need no escaping.
+- `run` is `"all"` (the full suite), `"self"` (the changed file itself, for the spec files), or a list of spec paths
+  relative to `working_directory`, given to Playwright as arguments (`e2e/home/`, `e2e/account/sign-in.spec.ts`).
+  `[]` marks files no spec sees. Paths start with a letter, a digit or a dot, hold no spaces or shell syntax and never
+  leave the working directory.
+- A rename counts as a change of both paths.
+- The map of the pull request is the one that applies, so a pull request that changes the map should have a rule that
+  sends the map to the full suite.
+- A broken map fails the `plan` job with the reason, rather than quietly running everything.
+
+The sharding is unchanged: the projects and shards of the run apply to the selected specs. A shard that gets none of
+them passes (`--pass-with-no-tests`, Playwright 1.49 or later). The caller is checked out in the `plan` job with
+`contents: read` and no secret; no setup runs there and nothing of the pull request is executed, only `git diff` and
+the parsing of the JSON file.
+
 ### Inputs of frontend-e2e
 
 `node_version`, `package_manager`, `working_directory`, `install_args` and `env_vars` mean the same as in
@@ -188,6 +232,7 @@ Files keep their content but not their permissions.
 | `start_script` | empty | script that serves the app in the background, such as `preview`; empty when `webServer` serves it |
 | `start_url` | empty | address that answers once `start_script` serves the app, such as `http://localhost:4173` |
 | `e2e_script` | `e2e` | the Playwright script with its arguments, such as `e2e --project=chromium` |
+| `e2e_affected_map` | empty | JSON map of changed files to spec folders, relative to `working_directory` ([above](#e2e-tests-only-the-specs-of-the-areas-a-pull-request-touches)); empty: always the full suite |
 | `browsers` | empty | browsers to install, such as `chromium firefox webkit`; empty: Playwright's default set |
 | `only_shell` | `true` | install the headless shell of Chromium instead of the full browser |
 | `projects` | empty | newline- or space-separated Playwright projects, each run in jobs of its own with `--project=<name>` (at most 8); empty: every job runs all projects |
@@ -344,5 +389,7 @@ inputs it refuses (shell syntax, paths outside the repository, reserved environm
 time limits), the test jobs `plan` lists for projects and shards, the merge of the blob reports, and the unit plan of
 pull requests built as Git repositories with a merge commit.
 `frontend-ci/tests/test_coverage_comment.mjs` checks the totals the coverage comment reads and the text it writes.
+`frontend-ci/tests/test_e2e_select.mjs` checks the globs, the map and its refusals, the choice of specs for a list of
+changed files, and the base of a pull request and of a run by hand, in real Git repositories.
 The `ci` workflow runs them with actionlint and shellcheck. The workflows themselves are verified by the callers' pull
 requests that adopt a new version.
