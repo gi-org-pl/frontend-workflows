@@ -465,7 +465,8 @@ jobs:
 Dependabot's pull requests are pre-checked like any other; those of every other bot are not (see [When it does not
 review](#when-it-does-not-review)). A dependency update changes a manifest, so it always **needs a person**. The review
 tells that person what moves and how far, which breaking changes the release notes in the description name, which uses
-in the code they affect and what configuration the update still needs ([reviewer instructions](REVIEWER.md#dependency-updates)).
+in the code they affect and what configuration the update still needs
+([reviewer instructions](REVIEWER.md#dependency-updates)).
 With the approval of the current head that the ruleset requires, the check passes once a person approves: no bypass of
 the ruleset is needed for it any more.
 

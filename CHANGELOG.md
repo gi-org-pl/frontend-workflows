@@ -6,8 +6,8 @@ policy](docs/INDEX.md#versioning).
 ## Unreleased
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, incremental reviews of new
-commits, pre-checks of Dependabot's pull requests, affected unit tests and shards in `frontend-ci`, and e2e jobs per project and shard and the specs of the
-changed areas in `frontend-e2e`; callers change nothing.
+commits, pre-checks of Dependabot's pull requests, affected unit tests and shards in `frontend-ci`, and e2e jobs per
+project and shard and the specs of the changed areas in `frontend-e2e`; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
