@@ -6,8 +6,8 @@ policy](docs/INDEX.md#versioning).
 ## Unreleased
 
 Minor: a new workflow, a pre-check that keeps reviews whose content did not change, incremental reviews of new
-commits, affected unit tests and shards in `frontend-ci`, and e2e jobs per project and shard and the specs of the
-changed areas in `frontend-e2e`; callers change nothing.
+commits, pre-checks of Dependabot's pull requests, affected unit tests and shards in `frontend-ci`, and e2e jobs per
+project and shard and the specs of the changed areas in `frontend-e2e`; callers change nothing.
 
 - **`frontend-screenshots.yml`**: the screenshots a pull request shows in its description - Storybook stories from
   a static build and app routes from a build, at up to five viewport widths, in Chromium, with reduced motion, a
@@ -70,6 +70,16 @@ changed areas in `frontend-e2e`; callers change nothing.
     carry-over re-anchors to the carried head. Callers must not let other workflows post pull request comments as
     `github-actions[bot]` from text a pull request controls (PROCESS.md, "What a calling repository must not do").
   Details: [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#incremental-review).
+- **`frontend-pre-check.yml`: Dependabot's pull requests are pre-checked.** The gate no longer skips a pull request
+  whose author is the Bot `dependabot[bot]` when the actor is Dependabot itself (no write-access lookup: it has no
+  collaborator permission) or a person with write access; every other bot is still skipped, and so are forks. The
+  reviewer is told from the API that the pull request is a dependency update and judges it by a new section of its
+  instructions: what moves and how far, the breaking changes the release notes name and the uses they affect, the
+  configuration and companion updates the new versions need. A change of a manifest still always needs a person, so
+  such a pull request passes with the required approval of its head instead of a bypass of the ruleset. Callers change
+  nothing in the workflow; for Dependabot's runs the secret `CLAUDE_CODE_OAUTH_TOKEN` must also be a Dependabot secret
+  of the repository, otherwise the check fails as before ("the secret is not available"). Details:
+  [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#dependabot).
 - **`frontend-ci.yml`: affected unit tests on pull requests, shards for the full suite.** New optional inputs; with
   the defaults a caller runs `unit_script` as before.
   - `unit_affected_script`: a pull request runs this script with its base commit (the first parent of the merge

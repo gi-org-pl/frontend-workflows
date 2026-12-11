@@ -485,6 +485,19 @@ class CollectTest(unittest.TestCase):
             with self.assertRaises(GitHubError):
                 collect.collect(FakeGitHub(routes), self.env(tmp))
 
+    def test_the_prompt_names_a_dependabot_update_by_its_author_only(self):
+        for user, expected in (({"login": "dependabot[bot]", "type": "Bot"}, True),
+                               ({"login": "dependabot[bot]", "type": "User"}, False),
+                               ({"login": "someone", "type": "User"}, False), (None, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                routes = self.routes()
+                routes["repos/gi-org-pl/app/pulls/1"].update(user=user, body="Dependabot opened this pull request")
+                env = self.env(tmp)
+                collect.collect(FakeGitHub(routes), env)
+                with open(os.path.join(env["CTX"], "PROMPT.md"), encoding="utf-8") as fh:
+                    text = fh.read()
+            self.assertEqual("it is a dependency update" in text, expected, user)
+
     def test_a_full_review_says_why(self):
         with tempfile.TemporaryDirectory() as tmp:
             scope = collect.collect(FakeGitHub(self.routes()), self.env(tmp, FULL_REASON="rebased"))

@@ -31,7 +31,9 @@ name: frontend-pre-check
 # pull_request_review (submitted, dismissed, edited: the check of the head is
 # derived again from the stored result, with no new review), grant
 # contents: read, pull-requests: write, issues: write, actions: read and
-# checks: read, and pass the secret CLAUDE_CODE_OAUTH_TOKEN.
+# checks: read, and pass the secret CLAUDE_CODE_OAUTH_TOKEN. A run Dependabot
+# triggers gets the repository's Dependabot secrets, not its Actions secrets,
+# and the token the caller's permissions grant (see PROCESS.md, "Dependabot").
 
 on:
   workflow_call:
@@ -167,6 +169,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           REPO: ${{ github.repository }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
           ACTOR: ${{ github.actor }}
           CALLER_REF: ${{ github.workflow_ref }}
           GH_TOKEN: ${{ github.token }}

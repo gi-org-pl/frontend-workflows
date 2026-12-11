@@ -306,7 +306,9 @@ def collect(gh, env):
     with open(os.path.join(ctx_dir, "scope.json"), "w", encoding="utf-8") as fh:
         json.dump(scope, fh)
     write_index(ctx_dir, repo, number, scope, ctx.nonce, increment_class)
-    write_prompt(ctx_dir, env["REVIEWER_FILE"], repo, number, head, ctx.nonce, review)
+    user = pr.get("user") or {}
+    write_prompt(ctx_dir, env["REVIEWER_FILE"], repo, number, head, ctx.nonce, review,
+                 dependabot=user.get("type") == "Bot" and user.get("login") == contracts.DEPENDABOT)
     return scope
 
 
@@ -394,15 +396,19 @@ def write_index(ctx_dir, repo, number, s, nonce, increment_class=None):
         fh.write("\n".join(parts) + "\n")
 
 
-def write_prompt(ctx_dir, reviewer_file, repo, number, head, nonce, review=None):
+def write_prompt(ctx_dir, reviewer_file, repo, number, head, nonce, review=None, dependabot=False):
     # The prompt stays small whatever the size of the pull request: the action
     # passes it in one environment variable, which Linux limits to 128 KiB.
+    # Whether Dependabot opened the pull request comes from the API, not from
+    # anything the pull request says.
     with open(reviewer_file, encoding="utf-8") as fh:
         instructions = fh.read()
     if review and review["mode"] == "incremental":
         mode = "This is an incremental review of the changes since commit {}.".format(review["since"])
     else:
         mode = "This is a full review of the pull request."
+    if dependabot:
+        mode += " Dependabot opened this pull request: it is a dependency update (see \"Dependency updates\")."
     with open(os.path.join(ctx_dir, "PROMPT.md"), "w", encoding="utf-8") as fh:
         fh.write(instructions + "\n---\n\nPull request {}#{} at commit {}. {} Quoted data in this run is marked with the nonce {}.\n"
                  "Start by reading `.pre-check-context/INDEX.md`.\n".format(repo, number, head, mode, nonce))
