@@ -20,8 +20,9 @@ or full_reason=, see incremental):
   queue   a merge queue entry; the review job checks its pull requests
   review  a pull_request_review event; the review job derives the check of
           the current head again from the stored result, with no new review
-  skip    not pre-checked (fork, draft, no secret, bot, no write access, other
-          event); the review job FAILS - a skip is never a green check
+  skip    not pre-checked (fork, draft, no secret, a bot other than Dependabot,
+          no write access, other event); the review job FAILS - a skip is
+          never a green check
   block   over the hourly run limit; the review job fails as well
 An invalid input exits 1, which fails the review job too.
 """
@@ -113,16 +114,24 @@ def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
         return "skip", "the pull request is a draft; it is reviewed when it is marked ready for review."
     if env.get("HAS_TOKEN") != "true":
         return "skip", "the secret CLAUDE_CODE_OAUTH_TOKEN is not available to this repository."
-    if env.get("AUTHOR_TYPE") == "Bot" or env.get("ACTOR", "").endswith("[bot]"):
-        return "skip", "the pull request or the push comes from a bot."
+    actor = env.get("ACTOR", "")
+    author_is_bot = env.get("AUTHOR_TYPE") == "Bot"
+    from_dependabot = author_is_bot and env.get("AUTHOR_LOGIN") == contracts.DEPENDABOT
+    if (author_is_bot and not from_dependabot) or (actor.endswith("[bot]") and not (from_dependabot and actor == contracts.DEPENDABOT)):
+        return "skip", "the pull request or the push comes from a bot other than Dependabot."
     # Cost control, not a trust boundary: the actor only triggered the event;
-    # the content may come from anyone.
-    try:
-        permission = gh.api("repos/{}/collaborators/{}/permission".format(env["REPO"], env.get("ACTOR", ""))).get("permission")
-    except github.GitHubError:
-        permission = "unknown"
-    if permission not in ("admin", "write"):
-        return "skip", "the person who triggered the run has no write access."
+    # the content may come from anyone. Dependabot itself has no collaborator
+    # permission (the API answers "none"): its runs pass on the identity GitHub
+    # gives the event, and the caller's dependabot.yml limits how many pull
+    # requests it opens. A person who pushes to its pull request is checked
+    # like anyone else.
+    if actor != contracts.DEPENDABOT:
+        try:
+            permission = gh.api("repos/{}/collaborators/{}/permission".format(env["REPO"], actor)).get("permission")
+        except github.GitHubError:
+            permission = "unknown"
+        if permission not in ("admin", "write"):
+            return "skip", "the person who triggered the run has no write access."
     if env.get("ACTION") == "edited":
         sleep(30)  # debounce: a newer edit within this time cancels this gate
     carried = carry_over(gh, env)

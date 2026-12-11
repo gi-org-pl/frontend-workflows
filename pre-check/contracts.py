@@ -52,7 +52,7 @@ OUTCOMES = {
     "human": (True, "pre-check: human review"),
     "unqueued": (False, ""),                      # merge queue entry with a pull request that has not passed on its head
     "invalid": (False, ""),                       # no valid result: the run failed, the output was malformed, or the input was refused
-    "skipped": (False, ""),                       # not pre-checked: fork, draft, bot, no write access, no secret, run limit
+    "skipped": (False, ""),                       # not pre-checked: fork, draft, a bot other than Dependabot, no write access, no secret, run limit
 }
 
 # (the outcome a rule forces at least, the reason shown, the test on the scope)
@@ -280,6 +280,11 @@ def config_fingerprint(env):
 # of the findings of a complete review (both written by report.sh only).
 MARKER = "<!-- gi-pre-check -->"
 BOT = "github-actions[bot]"
+
+# The one bot whose pull requests are pre-checked (gate.py): its runs get the
+# Dependabot secrets of the repository, and the reviewer judges its pull
+# requests as dependency updates (docs/pre-check/REVIEWER.md).
+DEPENDABOT = "dependabot[bot]"
 
 # The hidden second line of the Pre-check comment (report.sh writes it). The
 # fields after the outcome came with the carry-over, the rest with the

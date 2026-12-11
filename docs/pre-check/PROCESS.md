@@ -55,7 +55,7 @@ There is one set of outcome states, defined once in
 | `changes` | at least one blocking finding, anywhere in the reviewer's list | `pre-check: changes` | failure (exit 1) |
 | `human` | a rule says a person must judge it (list below), or the reviewer's output looked like it contained a credential and was withheld | `pre-check: human review` | success (exit 0) with a warning annotation "Needs a person's review: …" where a ruleset requires an approval of the current head or a person who can write to the repository approved it; failure (exit 1) otherwise |
 | `invalid` | no valid result: the reviewer failed or returned a malformed result, the scope broke its schema, an exclusion is outside the policy, or a file name contains a control character or a backtick | none | failure (exit 1) |
-| `skipped` | not pre-checked: a fork, a draft, a bot, an actor without write access, no secret, or the hourly run limit | none | failure (exit 1) |
+| `skipped` | not pre-checked: a fork, a draft, a bot other than Dependabot, an actor without write access, no secret, or the hourly run limit | none | failure (exit 1) |
 | `unqueued` | a `merge_group` entry with a pull request that has no passing check on its head, or whose members cannot be established | none | failure (exit 1) |
 
 **"Needs a person" passes the check; the person's approval is the gate.** A pull request the pre-check cannot judge is
@@ -75,9 +75,9 @@ head again from the stored result (see [Reviews](#reviews-re-derive-the-check));
 next push or description edit. A separate neutral check run (`frontend-pre-check / outcome`) would show the state among
 the checks, but publishing it needs `checks: write` in every caller: a new required permission, so a major release, for
 a signal the label, the annotation and the comment already give. "Changes needed" and a run that did not finish still
-fail. A pull request that was not pre-checked (fork, draft, bot, no secret, run limit) still fails too, as the security
-review required that a skip never passes; whether it should pass like "needs a person" is an open question for the
-owner.
+fail. A pull request that was not pre-checked (fork, draft, a bot other than Dependabot, no secret, run limit) still
+fails too, as the security review required that a skip never passes; whether it should pass like "needs a person" is
+an open question for the owner.
 
 A pull request **needs a person** when any of these holds - each is decided by a rule, not by the model:
 
@@ -111,10 +111,11 @@ and return a falsely clean result. "Clean" and "advisory" are therefore neither 
 pre-check is never a person's sign-off. Anything automated must read the `frontend-pre-check / review` check run of the
 pull request's **head commit**, never the label: anyone with triage access, and any workflow, can set a label.
 
-**Bots and forks.** Because a skip fails the check, a Dependabot or other bot pull request, a fork pull request, and
-every pull request in a repository where the secret is not available fail `frontend-pre-check / review`. Where the
+**Bots and forks.** Because a skip fails the check, a pull request of a bot other than Dependabot, a fork pull request,
+and every pull request in a repository where the secret is not available fail `frontend-pre-check / review`. Where the
 check is required, such a pull request is merged by a person with the right to bypass the ruleset, after their own
-review - deliberately: nothing reviewed it otherwise.
+review - deliberately: nothing reviewed it otherwise. Dependabot's pull requests are pre-checked (see
+[Dependabot](#dependabot)) and need a person's approval like any change of dependencies.
 
 ## What the reviewer gets
 
@@ -327,7 +328,7 @@ Pre-check comment saying why):
 - the pull request comes from a fork - secrets are not available there,
 - the pull request is a draft (it is reviewed when it is marked ready for review),
 - the secret `CLAUDE_CODE_OAUTH_TOKEN` is not available to the repository,
-- the pull request or the push comes from a bot,
+- the pull request or the push comes from a bot other than Dependabot (see [Dependabot](#dependabot)),
 - the person who triggered the run has no write access,
 - the pull request had more than `max_runs_per_hour` runs in the last hour.
 
@@ -456,6 +457,42 @@ jobs:
 - **`merge_group`** lets the check pass for queue entries whose pull requests passed.
 - **`actions: read`** lets the gate count the runs of the last hour; **`checks: read`** lets the review job read the
   pull requests' check runs for a merge queue entry.
+- **Dependabot** needs the same secret among the repository's Dependabot secrets (see [Dependabot](#dependabot)); the
+  caller does not change.
+
+## Dependabot
+
+Dependabot's pull requests are pre-checked like any other; those of every other bot are not (see [When it does not
+review](#when-it-does-not-review)). A dependency update changes a manifest, so it always **needs a person**. The review
+tells that person what moves and how far, which breaking changes the release notes in the description name, which uses
+in the code they affect and what configuration the update still needs ([reviewer instructions](REVIEWER.md#dependency-updates)).
+With the approval of the current head that the ruleset requires, the check passes once a person approves: no bypass of
+the ruleset is needed for it any more.
+
+- **Who counts as Dependabot.** The gate reviews a pull request whose author is the Bot `dependabot[bot]` when the actor
+  of the event is `dependabot[bot]` itself, or a person with write access (one who pushed a fix to its branch, checked
+  as for any pull request). Any other bot as author or actor is still skipped - `github-actions[bot]`, other apps,
+  Dependabot pushing to a branch it did not open - and the head must be in the repository itself, as always. Dependabot
+  has no collaborator permission (the API answers `none`), so its own runs skip that check; GitHub sets the actor and
+  the author, and a re-run keeps `dependabot[bot]` as the actor. The run limit applies as to any pull request.
+- **The secret.** A run that Dependabot triggers gets only the repository's **Dependabot secrets**, never its Actions
+  secrets ([GitHub docs][dependabot-actions]). The caller passes `secrets.CLAUDE_CODE_OAUTH_TOKEN` as before, and for
+  these runs it resolves to the Dependabot secret of that name: an organisation Dependabot secret limited to the
+  repositories that run the pre-check, or a repository one. Without it the gate answers that the secret is not available
+  and the check fails, as it did for every Dependabot pull request before.
+- **The token.** Such a run starts with a read-only `GITHUB_TOKEN`, and the `permissions` key raises it. The caller's
+  job already grants `pull-requests: write` and `issues: write`, so the gate and the review job set labels and post the
+  Pre-check comment as for any pull request (a run Dependabot triggered in a calling repository on 2026-12-11 had
+  `PullRequests: write` and `Issues: write`). Neither `pull_request_target` nor a second workflow is needed, and the
+  split of the jobs stays as it is: `analyse` holds the secret with a read-only token, `review` the write token without
+  the secret, and no code of the pull request runs in any job.
+- **What the update brings.** The pre-check never installs or runs the new versions: it reads the manifest diff and the
+  description. The lock file is left out of the diff by the policy and needs a person in any case. The release notes in
+  the description are written by the packages' authors and are quoted data like any description; at worst they mislead
+  the reviewer into a falsely clean report, which the manifest rule overrides.
+- **Cost.** Every update and every rebase that changes a patch is a new review; a rebase that leaves the patches and the
+  description byte-identical is carried over. The caller's `dependabot.yml` (groups, schedule,
+  `open-pull-requests-limit`) bounds how many there are, and `max_runs_per_hour` bounds each pull request.
 
 ## Reviews re-derive the check
 
@@ -673,7 +710,8 @@ The options, from the simplest:
    A pull request that needs a person passes the check, so the **required approval of the current head is its gate**:
    a ruleset on the base branch that requires at least one approval and either dismisses stale approvals on push or
    requires approval of the most recent push. Without that rule the check fails for such a pull request, as it did
-   before. Bot and fork pull requests, which are not pre-checked, need someone with the right to bypass the ruleset.
+   before. Fork pull requests and those of bots other than Dependabot, which are not pre-checked, need someone with
+   the right to bypass the ruleset.
 2. **Label only**: the check is not required; the label and the summary inform the person, who decides.
 
 Until the organisation has made the settings below and the first weeks of runs have been looked at, use option 2: the
@@ -688,7 +726,8 @@ Three kinds of actors matter:
 1. **Anyone with write access to the repository.** Under `pull_request`, the caller workflow is read from the pull
    request's merge ref. A writer can change the caller's inputs, add a job named `review`, or add a step that prints
    `CLAUDE_CODE_OAUTH_TOKEN`. Nothing inside the reusable workflow can prevent that; it is handled by the settings
-   below.
+   below. A run Dependabot triggers reads the caller from its own branch; a writer who pushes there makes the next run
+   theirs, with the Actions secrets and the write-access check of any pull request.
 2. **Anyone who writes text or code the reviewer reads.** The diff, the description, linked issues and documents and
    file names are attacker-influenced. They can make the reviewer report wrongly - prompt injection is assumed to work
    sometimes - but they cannot make it act: it has a read-only token, read tools confined to the workspace, no shell,
@@ -786,7 +825,8 @@ These are not code. Without them a writer can bypass the pre-check, or read the 
    requests.
 4. **Limit the secret.** Organisation → Settings → Secrets and variables → Actions → `CLAUDE_CODE_OAUTH_TOKEN` →
    Repository access: "Selected repositories", only the repositories that run the pre-check. Rotate the token
-   (`claude setup-token`) when someone with write access leaves.
+   (`claude setup-token`) when someone with write access leaves. For [Dependabot's](#dependabot) pull requests the same
+   secret is also a Dependabot secret (Secrets and variables → Dependabot), limited the same way and rotated with it.
 5. **Stronger: keep the secret in an environment.** Repository → Settings → Environments → New environment
    `pre-check` → Environment secrets: `CLAUDE_CODE_OAUTH_TOKEN`, then delete the organisation secret. With "Required
    reviewers" on the environment, no job - including one a writer adds in a pull request - gets the token without an
@@ -800,9 +840,10 @@ These are not code. Without them a writer can bypass the pre-check, or read the 
    `actions/checkout` and reusable workflows from `gi-org-pl/frontend-workflows`.
 8. **Require the right check, read the right signal.** If the check is required: Repository → Settings → Rules →
    Rulesets → "Require status checks to pass" → `frontend-pre-check / review` from GitHub Actions, and decide who may
-   bypass it (bot and fork pull requests depend on that), and require an approval of the current head in a ruleset
-   (at least one approval, and "Dismiss stale pull request approvals when new commits are pushed" or "Require approval
-   of the most recent reviewable push") - it is the gate for "needs a person". Automation that depends on the pre-check
+   bypass it (fork pull requests and those of bots other than Dependabot depend on that), and require an approval of
+   the current head in a ruleset (at least one approval, and "Dismiss stale pull request approvals when new commits are
+   pushed" or "Require approval of the most recent reviewable push") - it is the gate for "needs a person", Dependabot's
+   updates included. Automation that depends on the pre-check
    reads that check run for the head commit, never the label, and nobody treats a green pre-check as a sign-off.
 9. **Re-audit on every bump of the action.** The secret stays safe because of the reviewer's sandbox in `analyse`: the
    tool set, the `Read` scope and denylist (`/proc`, `~/.ssh`, `~/.claude*`, `/tmp`, runner temp and tools, `.git/`), no
@@ -876,3 +917,4 @@ The data passed between them, and where it is checked:
 
 [code-review]: https://github.com/gi-org-pl/gi-tech-standards/blob/main/docs/process/CODE_REVIEW.md
 [conventional-comments]: https://github.com/gi-org-pl/gi-tech-standards/blob/main/docs/process/CODE_REVIEW.md#conventional-comments
+[dependabot-actions]: https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions

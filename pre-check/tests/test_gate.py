@@ -80,6 +80,41 @@ class DecisionTableTest(unittest.TestCase):
         self.assertEqual((verdict, slept), ("run", [30]))
 
 
+DEPENDABOT = {"AUTHOR_TYPE": "Bot", "AUTHOR_LOGIN": "dependabot[bot]", "ACTOR": "dependabot[bot]",
+              "HEAD_REF": "dependabot/npm_and_yarn/x-1.2.3"}
+
+
+class DependabotTest(unittest.TestCase):
+    def test_a_dependabot_pull_request_is_reviewed_without_a_permission_lookup(self):
+        github = FakeGitHub({RUNS: runs(0)})
+        self.assertEqual(decide(env(**DEPENDABOT), github)[0], "run")
+        self.assertFalse([c for c in github.calls if "/collaborators/" in c])
+
+    def test_a_person_who_pushes_to_it_needs_write_access(self):
+        person = dict(DEPENDABOT, ACTOR="someone")
+        self.assertEqual(decide(env(**person))[0], "run")
+        self.assertEqual(decide(env(**person), gh(permission="read"))[0], "skip")
+
+    def test_other_bots_and_lookalikes_are_skipped(self):
+        cases = [
+            dict(DEPENDABOT, AUTHOR_LOGIN="renovate[bot]", ACTOR="renovate[bot]"),
+            dict(DEPENDABOT, ACTOR="github-actions[bot]"),       # another bot pushed to its branch
+            dict(DEPENDABOT, AUTHOR_LOGIN="someone"),             # Dependabot pushed to another bot's branch
+            dict(DEPENDABOT, AUTHOR_TYPE="User"),                 # only the Bot type counts as Dependabot
+            dict(DEPENDABOT, AUTHOR_LOGIN="Dependabot[bot]"),     # exact login only
+            dict(DEPENDABOT, AUTHOR_TYPE="User", AUTHOR_LOGIN="someone"),  # Dependabot pushed to a person's branch
+            dict(DEPENDABOT, AUTHOR_LOGIN=""),
+        ]
+        for case in cases:
+            self.assertEqual(decide(env(**case), FakeGitHub({RUNS: runs(0)}))[0], "skip", case)
+
+    def test_the_other_rules_still_apply(self):
+        github = FakeGitHub({RUNS: runs(0)})
+        for extra in ({"HEAD_REPO": "someone/fork"}, {"DRAFT": "true"}, {"HAS_TOKEN": "false"}):
+            self.assertEqual(decide(env(**dict(DEPENDABOT, **extra)), github)[0], "skip", extra)
+        self.assertEqual(decide(env(**DEPENDABOT), FakeGitHub({RUNS: runs(9)}))[0], "block")
+
+
 class InputTest(unittest.TestCase):
     def test_valid_inputs(self):
         gate.check_inputs(env())
