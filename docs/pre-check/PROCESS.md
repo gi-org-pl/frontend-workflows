@@ -476,6 +476,12 @@ the ruleset is needed for it any more.
   Dependabot pushing to a branch it did not open - and the head must be in the repository itself, as always. Dependabot
   has no collaborator permission (the API answers `none`), so its own runs skip that check; GitHub sets the actor and
   the author, and a re-run keeps `dependabot[bot]` as the actor. The run limit applies as to any pull request.
+- **The reviewer's action lets only Dependabot in.** `anthropics/claude-code-action` refuses a run that a bot triggered
+  unless the bot is in its `allowed_bots` input. The gate names `dependabot[bot]` in its output `bot` only for a run
+  Dependabot itself triggered, and the analyse job passes `allowed_bots` only when that output is exactly
+  `dependabot[bot]`; otherwise the input stays empty and the action refuses every bot. A bot actor passes the action's
+  own write-access check by its `[bot]` suffix, and the action treats Dependabot's pull request as one from an
+  untrusted author, which only denies shell commands the reviewer does not have anyway.
 - **The secret.** A run that Dependabot triggers gets only the repository's **Dependabot secrets**, never its Actions
   secrets ([GitHub docs][dependabot-actions]). The caller passes `secrets.CLAUDE_CODE_OAUTH_TOKEN` as before, and for
   these runs it resolves to the Dependabot secret of that name: an organisation Dependabot secret limited to the
@@ -901,6 +907,7 @@ The data passed between them, and where it is checked:
 | From | To | What | Checked by |
 | --- | --- | --- | --- |
 | `gate.py` | review job | `verdict` (`run`, `carry`, `queue`, `review`, `skip`, `block`), a fixed-text `reason`, and the fingerprints of the description and the review settings; for `carry` also the patch set and the base it compared | `report.sh publish` refuses any other verdict; every fingerprint is checked as hexadecimal |
+| `gate.py` | the Review step of `analyse` | for `run` that Dependabot triggered: `bot` = `dependabot[bot]`, else empty | the workflow passes `allowed_bots` only when `bot` is exactly `dependabot[bot]` |
 | `gate.py` | `context/collect.py` | for `run`: `since` (the commit of the stored result to review the changes since) or `full_reason` (a code of `contracts.FULL_REASONS`) | the collector takes `since` only as a full SHA and reads the stored result again |
 | `context/collect.py` | `review/` | `scope.json` (with the merge base and the patch set the diff came from, and `review`: full or incremental, since which commit, why a full review, the fingerprint of the earlier record), passed to the review job as a one-day artifact | `scope.schema.json`, when written and again in `evaluate.py` |
 | the Pre-check comment | `report.sh`, `evaluate.py` | the record of the earlier findings, for an incremental review | its fingerprint against the state line and the scope (`contracts.decode_record`), its shape against `RECORD_SCHEMA` |

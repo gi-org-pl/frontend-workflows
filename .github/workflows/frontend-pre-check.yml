@@ -133,6 +133,7 @@ jobs:
       base: ${{ steps.decide.outputs.base }}
       since: ${{ steps.decide.outputs.since }}
       full_reason: ${{ steps.decide.outputs.full_reason }}
+      bot: ${{ steps.decide.outputs.bot }}
     steps:
       - name: Check out the pre-check scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -278,6 +279,9 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
+          # The action refuses a run a bot triggered unless the bot is listed:
+          # Dependabot, only when the gate found that it triggered this run.
+          allowed_bots: ${{ needs.gate.outputs.bot == 'dependabot[bot]' && 'dependabot[bot]' || '' }}
           prompt: ${{ steps.context.outputs.prompt }}
           settings: '{"disableAllHooks": true}'
           classify_inline_comments: "false"

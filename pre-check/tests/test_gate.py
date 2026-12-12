@@ -90,6 +90,12 @@ class DependabotTest(unittest.TestCase):
         self.assertEqual(decide(env(**DEPENDABOT), github)[0], "run")
         self.assertFalse([c for c in github.calls if "/collaborators/" in c])
 
+    def test_only_dependabot_itself_is_named_for_the_reviewers_action(self):
+        for extra, expected in ((DEPENDABOT, "dependabot[bot]"), (dict(DEPENDABOT, ACTOR="someone"), None), ({}, None)):
+            outputs = {}
+            gate.decide(gh(), env(**extra), now=NOW, sleep=lambda _: None, outputs=outputs)
+            self.assertEqual(outputs.get("bot"), expected, extra)
+
     def test_a_person_who_pushes_to_it_needs_write_access(self):
         person = dict(DEPENDABOT, ACTOR="someone")
         self.assertEqual(decide(env(**person))[0], "run")
@@ -667,7 +673,23 @@ class IncrementalTest(unittest.TestCase):
             with open(output, encoding="utf-8") as fh:
                 text = fh.read()
         self.assertIn("verdict=run\n", text)
-        self.assertIn("since={}\nfull_reason=\n".format(OLD_HEAD), text)
+        self.assertIn("since={}\nfull_reason=\nbot=\n".format(OLD_HEAD), text)
+
+    def test_only_a_run_dependabot_triggered_names_it_for_the_analyse_job(self):
+        import tempfile
+        for extra, expected in ((DEPENDABOT, "bot=dependabot[bot]\n"), (dict(DEPENDABOT, ACTOR="someone"), "bot=\n"),
+                                (dict(DEPENDABOT, DRAFT="true"), "bot=\n")):
+            with tempfile.TemporaryDirectory() as tmp:
+                output = os.path.join(tmp, "output")
+                fake = self.gh()
+                fake.GitHubError = GitHubError
+                with unittest.mock.patch.object(gate, "github", fake), \
+                        unittest.mock.patch.dict(os.environ, dict(env(HEAD_SHA=HEAD, GITHUB_OUTPUT=output, **extra)),
+                                                 clear=True), \
+                        unittest.mock.patch("sys.stdout"):
+                    gate.main()
+                with open(output, encoding="utf-8") as fh:
+                    self.assertTrue(fh.read().endswith(expected), extra)
 
 
 if __name__ == "__main__":
