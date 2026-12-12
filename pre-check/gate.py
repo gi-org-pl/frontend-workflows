@@ -8,7 +8,8 @@ branch of it without GitHub.
 Verdicts (written to GITHUB_OUTPUT as verdict= and reason=, with the
 fingerprint of the description, the fingerprint of the review settings and,
 for carry, the patch set and the base it was taken against; for run, since=
-or full_reason=, see incremental):
+or full_reason=, see incremental, and bot=, the one bot the reviewer's action
+may run for, when Dependabot itself triggered the run):
   run     review the pull request: only the changes since the commit of the
           stored result (since=, an incremental review) when that result can
           be built on, otherwise all of it (full_reason= says why)
@@ -132,6 +133,10 @@ def decide(gh, env, now=None, sleep=time.sleep, outputs=None):
             permission = "unknown"
         if permission not in ("admin", "write"):
             return "skip", "the person who triggered the run has no write access."
+    elif outputs is not None:
+        # The reviewer's action refuses a run a bot triggered unless that bot is
+        # in its allowed_bots: only Dependabot, and only for a run it triggered.
+        outputs["bot"] = contracts.DEPENDABOT
     if env.get("ACTION") == "edited":
         sleep(30)  # debounce: a newer edit within this time cancels this gate
     carried = carry_over(gh, env)
@@ -289,9 +294,10 @@ def main():
     # decided on.
     fingerprint = outputs.get("fingerprint") or pr_fingerprint(github, env)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-        fh.write("verdict={}\nreason={}\nfingerprint={}\nconfig={}\npatches={}\nbase={}\nsince={}\nfull_reason={}\n".format(
+        fh.write("verdict={}\nreason={}\nfingerprint={}\nconfig={}\npatches={}\nbase={}\nsince={}\nfull_reason={}\nbot={}\n".format(
             verdict, reason, fingerprint, contracts.config_fingerprint(env), outputs.get("patches", ""),
-            outputs.get("base", ""), outputs.get("since", ""), outputs.get("full", "")))
+            outputs.get("base", ""), outputs.get("since", ""), outputs.get("full", ""),
+            outputs.get("bot", "") if verdict == "run" else ""))
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
             fh.write("Pre-check: {}\n".format(reason))

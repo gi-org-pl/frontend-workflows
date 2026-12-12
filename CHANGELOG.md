@@ -80,6 +80,10 @@ project and shard and the specs of the changed areas in `frontend-e2e`; callers 
   nothing in the workflow; for Dependabot's runs the secret `CLAUDE_CODE_OAUTH_TOKEN` must also be a Dependabot secret
   of the repository, otherwise the check fails as before ("the secret is not available"). Details:
   [docs/pre-check/PROCESS.md](docs/pre-check/PROCESS.md#dependabot).
+  - **The reviewer's action lets Dependabot in.** `anthropics/claude-code-action` refused the first Dependabot run
+    ("Workflow initiated by non-human actor"). The gate now names `dependabot[bot]` in a new output `bot` for a run
+    Dependabot itself triggered, and the analyse job passes it as `allowed_bots` only then; every other bot stays
+    refused by the action as well.
 - **`frontend-ci.yml`: affected unit tests on pull requests, shards for the full suite.** New optional inputs; with
   the defaults a caller runs `unit_script` as before.
   - `unit_affected_script`: a pull request runs this script with its base commit (the first parent of the merge
