@@ -27,14 +27,14 @@ RESULT = {
                          decision("One provider at the root", "wraps the router in `root.tsx`.", "low")],
     },
     "findings": [
-        {"severity": "non-blocking", "path": "src/services/auth/client/authClient.ts", "line": 4, "inline": False,
+        {"severity": "non-blocking", "subject": "code", "path": "src/services/auth/client/authClient.ts", "line": 4, "inline": False,
          "title": "The stand-in client is the app's client in every build, production included",
          "body": "What: `authClient` is `createMockAuthClient()`. Why: a production build would sign anyone in. "
                  "Fix: choose the client by environment."},
-        {"severity": "non-blocking", "path": "src/services/auth/client/createMockAuthClient.ts", "line": 3, "inline": True,
+        {"severity": "non-blocking", "subject": "code", "path": "src/services/auth/client/createMockAuthClient.ts", "line": 3, "inline": True,
          "title": "Zod schema and helpers sit in the client file, not in `schemas/` and `utils/`",
          "body": "What: the file holds `stateSchema` and five helpers. Why: AGENTS.md 4.4. Fix: move them."},
-        {"severity": "non-blocking", "path": "src/services/auth/client/createMockAuthClient.ts", "line": 9, "inline": False,
+        {"severity": "non-blocking", "subject": "code", "path": "src/services/auth/client/createMockAuthClient.ts", "line": 9, "inline": False,
          "title": "Abort listener in `wait` is never removed",
          "body": "What: `addEventListener` without `{ once: true }`. Why: listeners pile up. Fix: remove it."},
     ],

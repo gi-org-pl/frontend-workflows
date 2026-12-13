@@ -110,19 +110,23 @@ CARRIED_BODY = ("Carried forward from an earlier review: the review of the chang
 UNCHANGED_BODY = ("Carried forward from an earlier review: the review of the changes since `{}` reported it as fixed, "
                   "but nothing it is about changed since then, so it still counts. Its details are in that earlier "
                   "review (the history of this comment) and in its inline comment, if it had one.")
-# Where a finding about the pull request's description points (REVIEWER.md).
-DESCRIPTION_PATHS = ("", "pr.md", ".pre-check-context/pr.md")
 
 
-def may_be_fixed(finding, changed, description_changed):
-    """Whether an earlier finding can have been fixed since: the file it is
-    about changed since the reviewed commit (CHANGED, every name the commits
-    since touched), or it is about the description and the description
-    changed. Otherwise the reviewer's "fixed" does not count - a description
-    edit alone, or a change elsewhere, never drops a finding about code."""
-    if finding["path"] in DESCRIPTION_PATHS:
-        return description_changed
-    return finding["path"] in changed
+def may_be_fixed(entry, changed, description_changed):
+    """Whether an earlier finding (a record ENTRY) can have been fixed since,
+    by its subject as stored when it was first raised
+    (contracts.record_subject):
+    - "code": the file it is about changed since the reviewed commit
+      (CHANGED, every name the commits since touched),
+    - "description": the description changed, or the file it names changed
+      (a finding such as "CI change not requested by a linked issue" is fixed
+      by linking the issue or by undoing the change).
+    Otherwise the reviewer's "fixed" does not count - a description edit
+    alone, or a change elsewhere, never drops a finding about code."""
+    named = entry["path"] not in ("",) + contracts.DESCRIPTION_PATHS and entry["path"] in changed
+    if contracts.record_subject(entry) == "description":
+        return description_changed or named
+    return named
 
 
 def combine(findings, earlier, statuses, since, changed=(), description_changed=False):
@@ -131,14 +135,17 @@ def combine(findings, earlier, statuses, since, changed=(), description_changed=
 
     - A finding the reviewer gives with the `earlier_id` of an earlier one is
       that finding, still open: it keeps the earlier id - so its inline
-      comment is not posted again - and an earlier blocking finding stays
-      blocking whatever severity it is given now.
+      comment is not posted again - and its subject, and an earlier blocking
+      finding stays blocking whatever severity it is given now.
     - A new finding at the same place with the same title as an earlier one
       (the same fingerprint) is that finding too: no second id.
+    - Any other finding is new; its subject is decided as in a full review
+      (contracts.finding_subject).
     - An earlier finding the reviewer reports as fixed (`earlier_findings`,
       status "fixed") and does not give again is fixed - left out and listed
-      as fixed - only when what it is about changed since (may_be_fixed);
-      otherwise it is carried forward, whatever the reviewer says.
+      as fixed - only when what it is about changed since (may_be_fixed, by
+      the subject it was first raised with); otherwise it is carried forward,
+      whatever the reviewer says.
     - Any other earlier finding - one the reviewer reports open, or does not
       mention at all - is carried forward as it was, with a fixed text.
     An id that is not one of the earlier findings counts for nothing."""
@@ -153,10 +160,13 @@ def combine(findings, earlier, statuses, since, changed=(), description_changed=
         if ref in known:
             given.add(ref)
             f["id"] = ref
+            # Set when it was first raised; a later review cannot change it.
+            f["subject"] = contracts.record_subject(known[ref])
             if known[ref]["severity"] == "blocking":
                 f["severity"] = "blocking"
         else:
             f["id"] = fingerprint(f)
+            f["subject"] = contracts.finding_subject(f)
         combined.append(f)
     fixed = []
     for e in earlier:
@@ -168,7 +178,7 @@ def combine(findings, earlier, statuses, since, changed=(), description_changed=
             continue
         body = (UNCHANGED_BODY if e["id"] in claimed else CARRIED_BODY).format(since[:7])
         carried = {"id": e["id"], "severity": e["severity"], "path": e["path"], "side": e["side"], "title": e["title"],
-                   "body": body, "inline": False, "carried": True}
+                   "subject": contracts.record_subject(e), "body": body, "inline": False, "carried": True}
         if e["line"]:
             carried["line"] = e["line"]
         combined.append(carried)
@@ -202,7 +212,7 @@ def evaluate(result, scope, coverage, result_schema, scope_schema, earlier=None)
         findings, fixed = combine(result["findings"], earlier, result["earlier_findings"], review["since"],
                                   review["changed"], review["description_changed"])
     else:
-        findings, fixed = [dict(f, id=fingerprint(f)) for f in result["findings"]], []
+        findings, fixed = [dict(f, id=fingerprint(f), subject=contracts.finding_subject(f)) for f in result["findings"]], []
         for f in findings:
             f.pop("earlier_id", None)
     blocking = sum(1 for f in findings if f["severity"] == "blocking")
