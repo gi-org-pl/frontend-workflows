@@ -20,6 +20,8 @@ project and shard and the specs of the changed areas in `frontend-e2e`; callers 
   only for a run by hand or a pull request from a branch of the caller's repository, never Dependabot. The
   publishing job runs no code of the caller. Callers grant `contents: write` and `pull-requests: write`; no secret.
   Usage: [docs/screenshots/SCREENSHOTS.md](docs/screenshots/SCREENSHOTS.md).
+  A path with no file is answered with `__spa-fallback.html` when the app build has one (React Router with prerendered
+  pages), else with `index.html`; before, its picture started with the prerendered home page.
 - `ci`: also runs Node tests (`tests/test_*.mjs`, `node --test`).
 - **`frontend-pre-check.yml`: reviews whose content did not change are kept.** Callers change nothing (no new input,
   permission or secret); adopting it is a bump of the pinned SHA, and the first run after the bump reviews in full.
