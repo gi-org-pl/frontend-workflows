@@ -3,6 +3,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 
+import { isStoryDone } from "./story.mjs";
+
 // One picture per shot of the plan: the page only, at the size of its
 // viewport and as long as its content, once it stands still.
 
@@ -26,8 +28,11 @@ const prepare = env("MOCKS_MODULE")
 // The same moment in every run, so a date on a page never changes a picture.
 const FIXED_TIME = new Date("2026-06-01T08:00:00Z");
 
+const PLAY_TIMEOUT_MS = 15_000;
+
 /**
  * Storybook marks the body once the story has rendered, or once it could not.
+ * The story's play function runs only after that, so the picture waits for it.
  *
  * @param {Page} page
  * @param {Shot} shot
@@ -39,6 +44,7 @@ const waitForStory = async (page, shot) => {
   await expect(body, `story ${shot.target} did not render`).toHaveClass(
     /sb-show-main/,
   );
+  await page.waitForFunction(isStoryDone, undefined, { timeout: PLAY_TIMEOUT_MS });
 };
 
 for (const shot of plan.shots) {

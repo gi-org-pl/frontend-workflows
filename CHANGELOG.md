@@ -22,6 +22,9 @@ project and shard and the specs of the changed areas in `frontend-e2e`; callers 
   Usage: [docs/screenshots/SCREENSHOTS.md](docs/screenshots/SCREENSHOTS.md).
   A path with no file is answered with `__spa-fallback.html` when the app build has one (React Router with prerendered
   pages), else with `index.html`; before, its picture started with the prerendered home page.
+- **`frontend-screenshots.yml`: a story with a `play` function is captured after the function has ended.** The picture
+  was taken as soon as the story had rendered, so it showed the state before the function or after it, depending on
+  the speed of the run. Callers change nothing but the pinned SHA.
 - `ci`: also runs Node tests (`tests/test_*.mjs`, `node --test`).
 - **`frontend-pre-check.yml`: reviews whose content did not change are kept.** Callers change nothing (no new input,
   permission or secret); adopting it is a bump of the pinned SHA, and the first run after the bump reviews in full.

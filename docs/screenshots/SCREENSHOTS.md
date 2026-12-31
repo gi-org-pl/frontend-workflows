@@ -44,9 +44,10 @@ Node, the package manager with its cache, the dependencies from the lockfile - *
 of a single-page app: `__spa-fallback.html`, which React Router writes when `index.html` is a prerendered page, else
 `index.html`). Chromium (the headless shell, cached by Playwright version) takes each story alone (`iframe.html`)
 and each route at each viewport, `workers` pages at a time: the full page, reduced motion, light scheme, `locale` and
-`timezone`, a fixed clock, animations stopped, fonts loaded, network idle. A story that Storybook reports as missing
-or broken fails the run. Yarn Plug'n'Play is not supported: the capture resolves `@playwright/test` from
-`node_modules`.
+`timezone`, a fixed clock, animations stopped, fonts loaded, network idle. A story with a `play` function is taken
+after that function has ended (at most 15 seconds), so the picture shows the state it leaves; a `play` function that
+fails does not fail the run. A story that Storybook reports as missing or broken does. Yarn Plug'n'Play is not
+supported: the capture resolves `@playwright/test` from `node_modules`.
 
 **Test data only.** A route of an app that calls an API should be answered with fixtures. `mocks_module` names a
 module of the caller (TypeScript or JavaScript, loaded by Playwright) whose default export prepares every page before
