@@ -74,7 +74,7 @@ on:
         type: string
         default: "build"
       app_dir:
-        description: "Folder of the app build with its index.html; a path with no file gets index.html"
+        description: "Folder of the app build with its index.html; a path with no file gets __spa-fallback.html, or index.html without one"
         type: string
         default: "build/client"
       mocks_module:
