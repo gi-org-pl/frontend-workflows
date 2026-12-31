@@ -38,6 +38,20 @@ describe("resolveFile()", () => {
     assert.equal(resolveFile(root, "/results/3f0c"), path.join(root, "index.html"));
   });
 
+  it("answers a path with no file with the empty shell when index.html is a prerendered page", () => {
+    const prerendered = path.join(root, "prerendered");
+    const shell = path.join(prerendered, "__spa-fallback.html");
+
+    mkdirSync(path.join(prerendered, "quizzes"), { recursive: true });
+    writeFileSync(path.join(prerendered, "index.html"), "home");
+    writeFileSync(path.join(prerendered, "quizzes", "index.html"), "quizzes");
+    writeFileSync(shell, "shell");
+
+    assert.equal(resolveFile(prerendered, "/results/3f0c?short"), shell);
+    assert.equal(resolveFile(prerendered, "/"), path.join(prerendered, "index.html"));
+    assert.equal(resolveFile(prerendered, "/quizzes?q=a"), path.join(prerendered, "quizzes", "index.html"));
+  });
+
   it("never leaves the folder", () => {
     const escape = `/../${path.basename(outside)}/secret.txt`;
 

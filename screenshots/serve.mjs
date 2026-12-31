@@ -6,8 +6,11 @@ import { fileURLToPath } from "node:url";
 // Serves a built folder (a static Storybook or a single-page app) on
 // 127.0.0.1, with no dependency of the caller:
 //   node serve.mjs <folder> <port>
-// A path with no file behind it gets the folder's index.html, so the router of
-// a single-page app answers it.
+// A path with no file behind it gets the empty shell of a single-page app, so
+// its router answers it: __spa-fallback.html, which React Router writes when
+// index.html is a prerendered page, else index.html.
+
+const FALLBACKS = ["__spa-fallback.html", "index.html"];
 
 const TYPES = {
   ".css": "text/css",
@@ -50,9 +53,7 @@ export const resolveFile = (root, requestPath) => {
 
   if (existsSync(index)) return index;
 
-  const fallback = path.join(root, "index.html");
-
-  return existsSync(fallback) ? fallback : null;
+  return FALLBACKS.map((name) => path.join(root, name)).find((fallback) => existsSync(fallback)) ?? null;
 };
 
 export const getContentType = (/** @type {string} */ file) =>
